@@ -788,12 +788,17 @@ final class Show {
             observeEnd(of: it)
             player.replaceCurrentItem(with: it)
             player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
+        } else if player.currentTime() < timeline.loopStart {
+            // 播放器没来得及停、还停在开屏尾巴上（暂停在半路时开了又关）：直接跳到循环开头，不再续放开屏
+            player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         // 还在淡入、播放器没来得及停的话它本来就在走；不管哪种，都等下面确认出画面再撤图
         if !paused { player.play() }
-        // 每 0.05 秒看一眼：播放项目就绪、画面层可显示、进度到了循环段并且往前走了，才撤静态图；5 秒还不行就留着静态图（总比露空白好）
+        // 每 0.05 秒看一眼：播放项目就绪、画面层可显示、进度到了循环段并且往前走了，才撤静态图。
+        // 没出画面就一直盖着静态图（总比露空白好），一直查到出画面、又切回静态、或浮层关掉为止
         let t0 = Date()
         var lastT = CMTime.invalid
+        var warned = false
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
             guard let self, !self.isStatic, self.staticToken == token, self.phase != .done else { timer.invalidate(); return }
             let now = self.player.currentTime()
@@ -802,8 +807,8 @@ final class Show {
             if self.player.currentItem?.status == .readyToPlay, self.playerView.playerLayer.isReadyForDisplay,
                now >= self.timeline.loopStart, moving || self.paused {
                 timer.invalidate(); self.unveilStill(token)
-            } else if Date().timeIntervalSince(t0) > 5 {
-                timer.invalidate(); log("恢复循环 5 秒还没出画面，静态图先留着")
+            } else if !warned && Date().timeIntervalSince(t0) > 5 {
+                warned = true; log("恢复循环 5 秒还没出画面，静态图先盖着，继续等")
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -827,6 +832,7 @@ final class Show {
         paused = p
         if p { player.pause() } else { player.play() }
         log(p ? "暂停循环背景" : "继续播放循环背景")
+        if p { updateStatic(fade: 0.5) }   // 开着静态背景、开屏尾巴还没放完就点了暂停：等不到放完，直接定格到最后一帧
     }
 
     /// 菜单里拖滑块时实时生效

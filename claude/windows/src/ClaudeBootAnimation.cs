@@ -545,6 +545,7 @@ namespace ClaudeBootAnimation
         Image still;                 // 盖在视频上面的静态图
         Image stillGone;             // 正在淡出撤掉的静态图（这时又打开静态背景就把它接回来）
         bool isStatic, stillLeaving; // stillLeaving：关掉静态背景后，新播放器稳稳动起来之前静态图先盖着
+        bool introClosing;           // 开屏播放器已经在淡出 / 已经关掉
         int staticToken;
         bool stillMissingLogged;
 
@@ -873,7 +874,7 @@ namespace ClaudeBootAnimation
                 swapFrom = null; swapTo = null; handFrom = null; handTo = null;
                 foreach (var m in new[] { loopA, loopB, retiring }) DisposePlayer(m);
                 loopA = null; loopB = null; activeLoop = null; retiring = null;
-                if (intro != null) { try { intro.Visibility = Visibility.Collapsed; intro.Stop(); intro.Close(); } catch { } }
+                if (intro != null) { introClosing = true; try { intro.Visibility = Visibility.Collapsed; intro.Stop(); intro.Close(); } catch { } }
                 Log.W("静态背景：停在开屏最后一帧，播放器已全部关掉");
             };
             if (stopAfter <= 0) { stop(); return; }
@@ -890,6 +891,15 @@ namespace ClaudeBootAnimation
             Log.W("静态背景关掉，恢复循环背景");
             if (loopA == null) CreateLoops();   // 播放器已经关掉了就重建
             else if (activeLoop != null) activeLoop.Play(); // 还在淡入、没来得及关：接着放（进静态前若暂停过，这里恢复）
+            if (intro != null && !introClosing)
+            {
+                // 开屏播放器还没关（开屏尾巴暂停在半路时开了又马上关）：它垫在静态图下面、盖在循环上面，淡出关掉
+                introClosing = true;
+                var iv = intro;
+                var f = new DoubleAnimation(0, TimeSpan.FromSeconds(0.25));
+                f.Completed += delegate { iv.Visibility = Visibility.Collapsed; try { iv.Stop(); iv.Close(); } catch { } };
+                iv.BeginAnimation(UIElement.OpacityProperty, f);
+            }
             lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1; // 卡住检测从现在重新算
             if (still != null) stillLeaving = true;
         }
@@ -899,7 +909,10 @@ namespace ClaudeBootAnimation
         void CheckStillLeave(long now)
         {
             if (!stillLeaving || still == null) return;
-            if (activeLoop == null || activeLoop.Position.TotalSeconds < 1.0) return;
+            if (activeLoop == null) return;
+            // 走过 1 秒（循环片本身不到 2 秒的话走过一半）才撤
+            double need = activeLoop.NaturalDuration.HasTimeSpan ? Math.Min(1.0, activeLoop.NaturalDuration.TimeSpan.TotalSeconds / 2) : 1.0;
+            if (activeLoop.Position.TotalSeconds < need) return;
             stillLeaving = false;
             var s = still; still = null; stillGone = s;
             var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.25));
@@ -981,6 +994,7 @@ namespace ClaudeBootAnimation
             {
                 // 开屏 0.25 秒淡出再关（跟重建时撤旧画面一样）。以前一下子收掉，云端录屏偶尔在这一刻漏出一帧黑
                 var iv = intro;
+                introClosing = true;
                 var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.25));
                 fade.Completed += delegate { iv.Visibility = Visibility.Collapsed; iv.Stop(); iv.Close(); };
                 iv.BeginAnimation(UIElement.OpacityProperty, fade);
@@ -1478,6 +1492,7 @@ namespace ClaudeBootAnimation
             introGone = true;
             var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.9)) { EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
             var iv = intro;
+            introClosing = true;
             fade.Completed += delegate { iv.Visibility = Visibility.Collapsed; iv.Stop(); iv.Close(); };
             intro.BeginAnimation(UIElement.OpacityProperty, fade);
             RampVolume(0, 0.9); // 开屏音效随画面一起淡出
@@ -1562,6 +1577,7 @@ namespace ClaudeBootAnimation
                 lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1; // 卡住检测从现在重新算
             }
             Log.W(p ? "暂停循环背景" : "继续播放循环背景");
+            if (p) UpdateStatic(0.5); // 开着静态背景、开屏尾巴还没放完就点了暂停：等不到放完，直接定格到最后一帧
         }
 
         /// 测试用：把 Claude 窗口那块屏幕截下来
