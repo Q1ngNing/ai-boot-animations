@@ -43,6 +43,7 @@ namespace ClaudeBootAnimation
     {
         public bool PlayIntro = true;            // Claude 启动时播放开屏动画
         public bool LoopBackground = true;       // 开屏后保留半透明循环背景
+        public bool StaticBackground = false;    // 静态背景：开屏放完后停在开屏最后一帧，不放循环视频（播放器全关，不解码）
         public double FadeStartSeconds = 10.767; // 成片里进入循环帧的时间点
         public double FadeDurationSeconds = 1.2; // 从不透明淡到半透明用多久
         public double ResidualAlpha = 0.25;      // 循环背景不透明度
@@ -81,6 +82,7 @@ namespace ClaudeBootAnimation
                     {
                         c.PlayIntro = B(d, "playIntro", c.PlayIntro);
                         c.LoopBackground = B(d, "loopBackground", c.LoopBackground);
+                        c.StaticBackground = B(d, "staticBackground", c.StaticBackground);
                         c.FadeStartSeconds = D(d, "fadeStartSeconds", c.FadeStartSeconds);
                         c.FadeDurationSeconds = D(d, "fadeDurationSeconds", c.FadeDurationSeconds);
                         c.ResidualAlpha = D(d, "residualAlpha", c.ResidualAlpha);
@@ -126,6 +128,7 @@ namespace ClaudeBootAnimation
                 sb.Append("  \"playIntro\" : " + L(PlayIntro) + ",\n");
                 sb.Append("  \"residualAlpha\" : " + N(ResidualAlpha) + ",\n");
                 sb.Append("  \"showSubtitles\" : " + L(ShowSubtitles) + ",\n");
+                sb.Append("  \"staticBackground\" : " + L(StaticBackground) + ",\n");
                 sb.Append("  \"subtitleFadeSeconds\" : " + N(SubtitleFadeSeconds) + ",\n");
                 sb.Append("  \"subtitleWidthRatio\" : " + N(SubtitleWidthRatio) + ",\n");
                 sb.Append("  \"subtitles\" : [\n");
@@ -538,6 +541,13 @@ namespace ClaudeBootAnimation
         // 开屏音量渐变
         double volFrom, volTo; DateTime volT0; double volDur = -1;
 
+        // ── 静态背景：开屏放完后盖一张开屏最后一帧（assets\intro-last.png），循环播放器全部关掉，不再解码 ──
+        Image still;                 // 盖在视频上面的静态图
+        bool isStatic, stillLeaving; // stillLeaving：关掉静态背景后，新播放器稳稳动起来之前静态图先盖着
+        long stillLeaveT0;
+        int staticToken;
+        bool stillMissingLogged;
+
         static string Asset(string name) { return Path.Combine(App.AssetsDir, name); }
 
         public Show(Target t, Config c, bool withIntro, Action onDone)
@@ -552,11 +562,9 @@ namespace ClaudeBootAnimation
                 && !(File.Exists(single) && File.GetLastWriteTimeUtc(single) > File.GetLastWriteTimeUtc(x2).AddSeconds(2));
             loopFile = overlapLoop ? "loop-x2.mp4" : "loop.mp4";
             Log.W(overlapLoop ? "循环段：重叠交接（loop-x2.mp4）" : "循环段：放完再接（loop.mp4）");
-            loopA = MakeLoopPlayer();
-            loopB = MakeLoopPlayer();
-            Panel.SetZIndex(loopA, 1); Panel.SetZIndex(loopB, 0);
-            grid.Children.Add(loopA); grid.Children.Add(loopB);
-            activeLoop = loopA;
+            // 直接开背景 + 静态背景：根本不建循环播放器，直接盖最后一帧
+            BitmapSource startStill = !withIntro && config.StaticBackground ? LoadStill() : null;
+            if (startStill == null) CreateLoops();
 
             if (withIntro)
             {
@@ -649,10 +657,11 @@ namespace ClaudeBootAnimation
             }
             else
             {
-                loopA.Play();
                 phase = Phase.Revealed;
+                if (startStill != null) EnterStatic(startStill, 0, 0);
+                else loopA.Play();
                 RampAlpha(config.ResidualAlpha, config.FadeDurationSeconds, null);
-                Log.W("直接开启循环背景，窗口 " + Target.Hwnd);
+                Log.W("直接开启循环背景" + (startStill != null ? "（静态背景）" : "") + "，窗口 " + Target.Hwnd);
             }
 
             // 解锁、远程桌面切回、换显示器 / 改分辨率之后，重建一次播放器
@@ -785,6 +794,112 @@ namespace ClaudeBootAnimation
         }
 
         MediaElement OtherLoop(MediaElement m) { return m == loopA ? loopB : loopA; }
+
+        /// 建两个循环播放器，loopA 上场（MakePlayer 里已经 Play 了；activeLoop 是它，打开后不会被停在第一帧）
+        void CreateLoops()
+        {
+            loopA = MakeLoopPlayer();
+            loopB = MakeLoopPlayer();
+            Panel.SetZIndex(loopA, 1); Panel.SetZIndex(loopB, 0);
+            grid.Children.Add(loopA); grid.Children.Add(loopB);
+            activeLoop = loopA;
+        }
+
+        // ── 静态背景 ──
+
+        /// 开屏最后一帧：发布包里跟视频一起带的 intro-last.png（release.sh 用 ffmpeg 从 intro.mp4 抽出来）。
+        /// 用户换了自己的 intro.mp4（比图片新）就不用这张图，免得停在对不上的画面上，照常放循环
+        BitmapSource LoadStill()
+        {
+            string png = Asset("intro-last.png"), mp4 = Asset("intro.mp4");
+            string why = null;
+            try
+            {
+                if (!File.Exists(png)) why = "没有 intro-last.png";
+                else if (File.Exists(mp4) && File.GetLastWriteTimeUtc(mp4) > File.GetLastWriteTimeUtc(png).AddSeconds(2)) why = "intro.mp4 比 intro-last.png 新（换过开屏视频）";
+                else
+                {
+                    var b = new BitmapImage();
+                    b.BeginInit(); b.CacheOption = BitmapCacheOption.OnLoad; b.UriSource = new Uri(png, UriKind.Absolute); b.EndInit();
+                    b.Freeze();
+                    return b;
+                }
+            }
+            catch (Exception ex) { why = "intro-last.png 读不了：" + ex.Message; }
+            if (!stillMissingLogged) { stillMissingLogged = true; Log.W(why + "，静态背景用不了，照常放循环"); }
+            return null;
+        }
+
+        /// 按设置切换：开着静态背景且开屏已放完 → 盖上最后一帧；关掉 → 恢复循环。重复调用没关系（拖滑块时什么都不做）
+        void UpdateStatic(double fade)
+        {
+            if (phase != Phase.Revealed || !introGone) return;
+            if (config.StaticBackground && !isStatic)
+            {
+                var img = LoadStill();
+                if (img != null) EnterStatic(img, fade, fade);
+            }
+            else if (!config.StaticBackground && isStatic) LeaveStatic();
+        }
+
+        /// 盖上最后一帧（fade 秒淡入），stopAfter 秒后把所有播放器停掉关掉——不只是暂停，解码器都释放
+        void EnterStatic(BitmapSource img, double fade, double stopAfter)
+        {
+            isStatic = true;
+            int token = ++staticToken;
+            paused = false;              // 静态背景本来就不动，「暂停」用不上；关掉静态背景后循环照常放
+            pendingAt = 0;               // 排着的重建作废
+            waitFrame = false;           // 不等视频出帧了
+            stillLeaving = false;
+            if (still == null)
+            {
+                still = new Image { Source = img, Stretch = Stretch.UniformToFill }; // 跟视频一样铺满裁切
+                RenderOptions.SetBitmapScalingMode(still, BitmapScalingMode.HighQuality);
+                Panel.SetZIndex(still, 5);
+                grid.Children.Add(still);
+            }
+            still.BeginAnimation(UIElement.OpacityProperty, null);
+            still.Opacity = 1;
+            if (fade > 0) still.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromSeconds(fade)));
+            Action stop = delegate
+            {
+                if (!isStatic || token != staticToken || phase == Phase.Done) return;
+                DropCandidate();
+                swapFrom = null; swapTo = null; handFrom = null; handTo = null;
+                foreach (var m in new[] { loopA, loopB, retiring }) DisposePlayer(m);
+                loopA = null; loopB = null; activeLoop = null; retiring = null;
+                if (intro != null) { try { intro.Visibility = Visibility.Collapsed; intro.Stop(); intro.Close(); } catch { } }
+                Log.W("静态背景：停在开屏最后一帧，播放器已全部关掉");
+            };
+            if (stopAfter <= 0) { stop(); return; }
+            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(stopAfter) };
+            t.Tick += delegate { t.Stop(); stop(); };
+            t.Start();
+        }
+
+        /// 关掉静态背景：重新建播放器从循环开头放（循环片头接的就是开屏片尾），新播放器稳稳走起来后再撤静态图
+        void LeaveStatic()
+        {
+            isStatic = false;
+            ++staticToken;
+            Log.W("静态背景关掉，恢复循环背景");
+            if (loopA == null) CreateLoops();   // 播放器已经关掉了就重建
+            else if (activeLoop != null) activeLoop.Play(); // 还在淡入、没来得及关：接着放（进静态前若暂停过，这里恢复）
+            lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1; // 卡住检测从现在重新算
+            if (still != null) { stillLeaving = true; stillLeaveT0 = clock.ElapsedMilliseconds; }
+        }
+
+        /// 新播放器稳稳走过 1 秒才撤静态图，0.25 秒淡出（跟 CheckRetire 同样的经验：刚开始那零点几秒画面还可能黑一两帧）
+        void CheckStillLeave(long now)
+        {
+            if (!stillLeaving || still == null) return;
+            if ((activeLoop == null || activeLoop.Position.TotalSeconds < 1.0) && now - stillLeaveT0 < 20000) return;
+            stillLeaving = false;
+            var s = still; still = null;
+            var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.25));
+            fade.Completed += delegate { grid.Children.Remove(s); };
+            s.BeginAnimation(UIElement.OpacityProperty, fade);
+        }
 
         void OnLoopEnded(object s, RoutedEventArgs e)
         {
@@ -976,7 +1091,7 @@ namespace ClaudeBootAnimation
         void LaterRebuild(string why) { LaterRebuild(why, 2000); }
         void LaterRebuild(string why, int delayMs)
         {
-            if (phase == Phase.Done) return;
+            if (phase == Phase.Done || isStatic) return; // 静态背景没有播放器，不用重建
             pendingWhy = why;
             pendingAt = clock.ElapsedMilliseconds + delayMs;
         }
@@ -986,7 +1101,7 @@ namespace ClaudeBootAnimation
         /// 前三次隔 8 秒，之后隔 1 分钟（比如显示器关着、或者这台电脑根本解不了这个视频），返回 false 表示这次先不重建
         bool RebuildLoops(string why)
         {
-            if (phase == Phase.Done || phase == Phase.Ending) return true;
+            if (phase == Phase.Done || phase == Phase.Ending || isStatic) return true;
             long now = clock.ElapsedMilliseconds;
             long gap = failStreak < 3 ? 8000 : 60000;
             if (lastRecoverMs >= 0 && now - lastRecoverMs < gap) return false;
@@ -1040,7 +1155,7 @@ namespace ClaudeBootAnimation
             nextSampleMs = now + 250;
             bool timerGap = lastSampleMs > 0 && now - lastSampleMs > 2000; // 电脑睡眠、整个程序卡住时计时器没跑，那段不算画面卡住
             lastSampleMs = now;
-            if (timerGap || paused || phase != Phase.Revealed || !introGone || hidden || activeLoop == null)
+            if (timerGap || paused || isStatic || phase != Phase.Revealed || !introGone || hidden || activeLoop == null)
             {
                 lastMoveMs = now; lastPos = -1; // 藏着、暂停着、还在开屏时不算；回来后重新计时
                 return;
@@ -1090,6 +1205,16 @@ namespace ClaudeBootAnimation
         {
             if (introGone) return;
             introGone = true;
+            // 静态背景：不接循环段，最后一帧原样停住，静态图盖上去（和开屏最后一帧是同一张画面，看不出切换）
+            BitmapSource img = config.StaticBackground && config.LoopBackground && (phase == Phase.Intro || phase == Phase.Revealed) ? LoadStill() : null;
+            if (img != null)
+            {
+                Log.W("开屏放完，停在最后一帧（静态背景）");
+                if (phase == Phase.Intro) Reveal(false);
+                EnterStatic(img, 0, 0.3); // 静态图先盖上，0.3 秒后再关开屏和循环播放器
+                CloseTop();
+                return;
+            }
             Log.W("开屏放完，接循环段");
             loopA.Play();
             activeLoop = loopA;
@@ -1114,6 +1239,7 @@ namespace ClaudeBootAnimation
             CheckHandoff();
             long now = clock.ElapsedMilliseconds;
             CheckRetire(now);
+            CheckStillLeave(now);
             DevHooks(now);
             if (pendingAt > 0 && now >= pendingAt && !hidden && !paused && phase == Phase.Revealed && introGone) // 暂停时先不重建，继续播放后再补
             {
@@ -1335,7 +1461,14 @@ namespace ClaudeBootAnimation
             Log.W("点了跳过开屏");
             if (!config.LoopBackground) { Finish(true); return; }
             HideSubtitles();
-            loopA.Play(); activeLoop = loopA;
+            BitmapSource img = config.StaticBackground ? LoadStill() : null;
+            if (img != null)
+            {
+                // 静态背景：不接循环段。最后一帧垫在开屏下面，开屏淡出后露出它，0.9 秒后关掉所有播放器
+                Panel.SetZIndex(intro, 6);
+                EnterStatic(img, 0, 0.9);
+            }
+            else { loopA.Play(); activeLoop = loopA; }
             introGone = true;
             var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.9)) { EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
             var iv = intro;
@@ -1355,6 +1488,7 @@ namespace ClaudeBootAnimation
             if (phase == Phase.Ending || phase == Phase.Done) return;
             if (phase == Phase.Revealed && alphaDur < 0) SetAlpha(c.ResidualAlpha);
             if (intro != null && !introGone) { volDur = -1; intro.Volume = c.IntroVolume; }
+            UpdateStatic(0.5); // 菜单 / 设置窗口里开关静态背景时马上切换
         }
 
         public void Finish(bool fast)
@@ -1397,14 +1531,15 @@ namespace ClaudeBootAnimation
         /// 正在放开屏或循环背景（不算正在淡出关掉）
         public bool Playing { get { return phase == Phase.Intro || phase == Phase.Revealed; } }
         public bool InIntro { get { return phase == Phase.Intro; } }
-        public bool CanPause { get { return phase == Phase.Revealed; } }
+        public bool CanPause { get { return phase == Phase.Revealed && !isStatic; } } // 静态背景时没有在放的视频
+        public bool IsStatic { get { return isStatic; } }
 
         // ── 暂停循环背景：画面停在当前这一帧，背景照样盖着；再点继续 ──
         bool paused;
         public bool Paused { get { return paused; } }
         public void SetPaused(bool p)
         {
-            if (phase != Phase.Revealed || p == paused) return;
+            if (phase != Phase.Revealed || p == paused || isStatic) return;
             if (p)
             {
                 if (swapFrom != null) FinishSwap();   // 正在接缝：先接完
@@ -1452,7 +1587,7 @@ namespace ClaudeBootAnimation
     public class SettingsWindow : Window
     {
         readonly App app;
-        CheckBox introBox, loopBox;
+        CheckBox introBox, loopBox, staticBox;
         Slider alphaSlider, volSlider;
         TextBlock alphaVal, volVal;
         bool loading;
@@ -1469,9 +1604,11 @@ namespace ClaudeBootAnimation
             sp.Children.Add(Header("打开 Claude 时"));
             introBox = new CheckBox { Content = "播放开屏动画", Margin = new Thickness(0, 6, 0, 4) };
             loopBox = new CheckBox { Content = "保留循环背景（半透明，点击穿透）", Margin = new Thickness(0, 4, 0, 4) };
+            staticBox = new CheckBox { Content = "背景停在开屏最后一帧（不放循环视频，省电）", Margin = new Thickness(0, 4, 0, 4) };
             introBox.Click += delegate { Changed(); };
             loopBox.Click += delegate { Changed(); };
-            sp.Children.Add(introBox); sp.Children.Add(loopBox);
+            staticBox.Click += delegate { Changed(); };
+            sp.Children.Add(introBox); sp.Children.Add(loopBox); sp.Children.Add(staticBox);
             sp.Children.Add(new TextBlock { Text = "两个都不勾 = 原装 Claude", Foreground = Brushes.Gray, FontSize = 12, Margin = new Thickness(0, 0, 0, 10) });
 
             alphaSlider = MakeSlider(sp, "背景不透明度", 0.8, out alphaVal);
@@ -1516,7 +1653,7 @@ namespace ClaudeBootAnimation
         {
             loading = true;
             var c = app.Config;
-            introBox.IsChecked = c.PlayIntro; loopBox.IsChecked = c.LoopBackground;
+            introBox.IsChecked = c.PlayIntro; loopBox.IsChecked = c.LoopBackground; staticBox.IsChecked = c.StaticBackground;
             alphaSlider.Value = c.ResidualAlpha; volSlider.Value = c.IntroVolume;
             alphaVal.Text = Math.Round(c.ResidualAlpha * 100) + "%"; volVal.Text = Math.Round(c.IntroVolume * 100) + "%";
             loading = false;
@@ -1528,6 +1665,7 @@ namespace ClaudeBootAnimation
             app.Update(delegate (Config c)
             {
                 c.PlayIntro = introBox.IsChecked == true; c.LoopBackground = loopBox.IsChecked == true;
+                c.StaticBackground = staticBox.IsChecked == true;
                 c.ResidualAlpha = alphaSlider.Value; c.IntroVolume = volSlider.Value;
             }, this);
         }
@@ -1541,7 +1679,7 @@ namespace ClaudeBootAnimation
         public Config Config;
         Show show;
         WF.NotifyIcon tray;
-        WF.ToolStripMenuItem introItem, loopItem, loopNowItem, pauseItem;
+        WF.ToolStripMenuItem introItem, loopItem, staticItem, loopNowItem, pauseItem;
         WF.ToolStripLabel alphaLabel, volLabel;
         WF.TrackBar alphaBar, volBar;
         SettingsWindow settings;
@@ -1738,7 +1876,9 @@ namespace ClaudeBootAnimation
             introItem.Click += delegate { Update(delegate (Config c) { c.PlayIntro = !c.PlayIntro; }, null); };
             loopItem = new WF.ToolStripMenuItem("保留循环背景");
             loopItem.Click += delegate { Update(delegate (Config c) { c.LoopBackground = !c.LoopBackground; }, null); };
-            m.Items.Add(introItem); m.Items.Add(loopItem);
+            staticItem = new WF.ToolStripMenuItem("背景停在开屏最后一帧");
+            staticItem.Click += delegate { Update(delegate (Config c) { c.StaticBackground = !c.StaticBackground; }, null); };
+            m.Items.Add(introItem); m.Items.Add(loopItem); m.Items.Add(staticItem);
             m.Items.Add(new WF.ToolStripSeparator());
 
             alphaLabel = new WF.ToolStripLabel("背景不透明度");
@@ -1789,6 +1929,7 @@ namespace ClaudeBootAnimation
             menuLoading = true;
             introItem.Checked = Config.PlayIntro;
             loopItem.Checked = Config.LoopBackground;
+            staticItem.Checked = Config.StaticBackground;
             bool playing = show != null && show.Playing;
             loopNowItem.Text = !playing ? "开启循环背景" : show.InIntro ? "关掉开屏动画" : "关掉循环背景";
             pauseItem.Text = playing && show.Paused ? "继续播放循环背景" : "暂停循环背景";

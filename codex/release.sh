@@ -20,6 +20,8 @@ cp -R windows/src windows/build.ps1 windows/install.ps1 windows/uninstall.ps1 "$
 cp windows/assets/LibreBodoni-Italic.ttf windows/assets/LibreBodoni-OFL.txt "$WOUT/assets/"
 cp ../LICENSE "$WOUT/"; cp assets/LICENSE.md "$WOUT/ASSETS-LICENSE.md"
 ffmpeg -v error -y -i assets/intro.mp4 -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 160k "$WOUT/assets/intro.mp4"
+# 开屏最后一帧存成图片，给「背景停在开屏最后一帧」（静态背景）用；从转好的 H.264 版抽，和 Windows 上播出来的一致（要比 intro.mp4 后生成，程序按修改时间判断图片是否过期）
+ffmpeg -v error -y -sseof -1 -i "$WOUT/assets/intro.mp4" -update 1 "$WOUT/assets/intro-last.png"
 ffmpeg -v error -y -i assets/loop.mp4 -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p -movflags +faststart -an "$WOUT/assets/loop.mp4"
 # 循环段连放两遍编成一个文件：Windows 版靠两半画面相同做「重叠交接」，接缝不闪（要比 loop.mp4 后生成，程序按修改时间判断用哪个）
 ffmpeg -v error -y -stream_loop 1 -i assets/loop.mp4 -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p -movflags +faststart -an "$WOUT/assets/loop-x2.mp4"

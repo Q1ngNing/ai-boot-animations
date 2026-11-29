@@ -20,6 +20,8 @@ struct Config: Codable {
     var playIntro = true
     /// 开屏后（或不放开屏时直接）保留半透明的循环背景
     var loopBackground = true
+    /// 静态背景：开屏照常放完，之后背景一直停在开屏最后一帧，不放循环视频（播放器整个停掉，不解码）
+    var staticBackground = false
     /// 什么时候开始透出界面（秒）：成片第 388 帧 ≈ 12.93s 起已经是循环片段（纤云剪进正片的），从这里开始透出
     /// 成片 25.27s 放完后接 assets/loop.mp4（循环段从第 126 帧起，正好接上成片末帧）
     var fadeStartSeconds = 12.93
@@ -51,6 +53,7 @@ struct Config: Codable {
         let legacyEnabled = ((try? d.container(keyedBy: Legacy.self).decodeIfPresent(Bool.self, forKey: .enabled)) ?? nil)
         playIntro = get(.playIntro, legacyEnabled ?? def.playIntro)
         loopBackground = get(.loopBackground, def.loopBackground)
+        staticBackground = get(.staticBackground, def.staticBackground)
         fadeStartSeconds = get(.fadeStartSeconds, def.fadeStartSeconds)
         fadeDurationSeconds = get(.fadeDurationSeconds, def.fadeDurationSeconds)
         residualAlpha = get(.residualAlpha, def.residualAlpha)
@@ -188,6 +191,21 @@ func buildTimeline(intro: URL?, loop: URL, repeats: Int) -> Timeline {
     return Timeline(asset: comp.copy() as! AVComposition, loopStart: loopStart)
 }
 
+/// 静态背景用：取开屏视频的最后一帧。开屏片尾就是平常进循环时的画面，停在这一帧不会跳。
+/// 运行时现取（不另外打包图片）：用户用 build.sh 换了自己的动画也能对上；前后容差都是 0，拿到的就是最后那一帧本身
+func lastFrameImage(of url: URL) -> CGImage? {
+    let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+    guard let track = asset.tracks(withMediaType: .video).first else { return nil }
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.requestedTimeToleranceBefore = .zero
+    gen.requestedTimeToleranceAfter = .zero
+    let fps = track.nominalFrameRate > 0 ? Double(track.nominalFrameRate) : 30
+    // 取「结尾往前半帧」那一刻正在显示的画面 = 最后一帧（正好取结尾那一刻常常会失败）
+    let t = track.timeRange.end - CMTime(seconds: 0.5 / fps, preferredTimescale: 600_000)
+    return try? gen.copyCGImage(at: t, actualTime: nil)
+}
+
 // MARK: - 视图
 
 final class PlayerView: NSView {
@@ -307,7 +325,7 @@ final class Show {
     let playerView: PlayerView
     let player = AVPlayer()
     let timeline: Timeline
-    let item: AVPlayerItem
+    var item: AVPlayerItem
     let videoOut = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
     var subObserver: Any?
     var currentSub = -1
@@ -328,11 +346,21 @@ final class Show {
     var sysAnim = false          // 窗口在做系统动画（最小化、还原、缩放、分屏）时浮层先藏起来
     var stableSince = Date()
     private(set) var paused = false   // 菜单「暂停循环背景」：画面停在当前这一帧，背景照样盖着
+    // 静态背景：开屏放完后盖一张开屏最后一帧的静态图，播放器整个停掉（换成空的，不再解码）
+    let introURL: URL
+    let stillLayer = CALayer()
+    var stillImage: CGImage?
+    var stillTried = false, stillLoading = false
+    var holdingForStill = false      // 直接开背景 + 静态背景：先不放视频，等最后一帧取出来直接盖上
+    private(set) var isStatic = false
+    var staticToken = 0
+    var introDone = false            // 开屏已经放完（或点了跳过、或这次根本没放开屏）
+    var introDoneObserver: Any?
 
     init(pid: pid_t, target: TargetWindow, config: Config, withIntro: Bool,
-         timeline: Timeline, onDone: @escaping (Show) -> Void) {
+         timeline: Timeline, introURL: URL, onDone: @escaping (Show) -> Void) {
         self.pid = pid; self.config = config; self.withIntro = withIntro; self.onDone = onDone
-        self.timeline = timeline
+        self.timeline = timeline; self.introURL = introURL
         item = AVPlayerItem(asset: timeline.asset)
         if withIntro { item.add(videoOut) }   // 点「跳过」时用来截当前这一帧做淡出
 
@@ -361,14 +389,7 @@ final class Show {
         player.replaceCurrentItem(with: item)
         player.actionAtItemEnd = .none
 
-        // 放完后跳回循环开头，避免重播开屏。
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            guard let self, self.phase != .done, !self.paused else { return }
-            log("时间线放到头，跳回循环开头继续")
-            self.player.seek(to: self.timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
-            self.player.play()
-        }
+        observeEnd(of: item)
 
         if withIntro {
             overlay.ignoresMouseEvents = false   // 开屏阶段拦住点击
@@ -389,8 +410,15 @@ final class Show {
                 self.inLoopAudio = true
                 self.rampVolume(to: 0, over: 1.5)   // 循环段只是风声，静音
             }
+            // 开屏放完的那一刻：开着静态背景就在这里盖上最后一帧、停掉播放器（正好接在开屏片尾，不会跳）
+            introDoneObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: timeline.loopStart)], queue: .main) { [weak self] in
+                guard let self, !self.introDone else { return }
+                self.introDone = true
+                self.updateStatic(fade: 0)
+            }
         } else {
             phase = .revealed
+            introDone = true
             inLoopAudio = true
             overlay.ignoresMouseEvents = true
             playerView.layer?.backgroundColor = NSColor.clear.cgColor
@@ -405,7 +433,9 @@ final class Show {
         }
         overlay.orderFront(nil)
         overlay.order(.above, relativeTo: target.number)
-        player.play()
+        if config.staticBackground { loadStill() }   // 趁开屏还在放先把最后一帧取好
+        if !withIntro && config.staticBackground { holdingForStill = true }   // 直接开背景：不放循环，等最后一帧
+        else { player.play() }
         log(withIntro ? "开始播放开屏动画，Antigravity 窗口 \(target.number) \(target.cocoaFrame)"
                       : "直接开启循环背景，Antigravity 窗口 \(target.number)")
         if !withIntro {
@@ -556,6 +586,29 @@ final class Show {
         log("点了跳过开屏")
         guard config.loopBackground else { finish(fast: true); return }
         hideSubtitles()
+        introDone = true
+        if config.staticBackground, let img = stillImage {
+            // 静态背景：不跳到循环段了。最后一帧垫在下面，当前画面截图盖在上面淡出；开屏音效淡完再停播放器
+            let snap = CALayer()
+            if let cur = currentFrameImage() {
+                snap.contents = cur
+                snap.contentsGravity = .resizeAspectFill
+                snap.frame = playerView.bounds
+                snap.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+                playerView.layer!.addSublayer(snap)
+            }
+            enterStatic(img, fade: 0, stopAfter: 0.9)
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.9)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
+            CATransaction.setCompletionBlock { snap.removeFromSuperlayer() }
+            snap.opacity = 0
+            CATransaction.commit()
+            inLoopAudio = true
+            rampVolume(to: 0, over: 0.9)
+            reveal(quick: true)
+            return
+        }
         // 先把当前这一帧截下来盖在上面，跳到循环段后再让它慢慢淡出，不会硬切
         let snap = CALayer()
         if let img = currentFrameImage() {
@@ -626,11 +679,135 @@ final class Show {
             overlay.animator().alphaValue = config.residualAlpha
         }
         // 开屏音效（冲击声、闪光）照常放完，等进入循环文件再换音量
+        updateStatic(fade: 0.5)   // 跳过开屏、还没取到最后一帧时，取到后再淡入
+    }
+
+    // MARK: 静态背景
+
+    /// 放完一整条后跳回循环开头继续（换了新的播放项目时要重新挂）
+    func observeEnd(of it: AVPlayerItem) {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        // 放完后跳回循环开头，避免重播开屏。
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: it, queue: .main) { [weak self] _ in
+            guard let self, self.phase != .done, !self.paused, !self.isStatic else { return }
+            log("时间线放到头，跳回循环开头继续")
+            self.player.seek(to: self.timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
+            self.player.play()
+        }
+    }
+
+    /// 后台取开屏最后一帧，只取一次；取到后按当前设置决定要不要盖上
+    func loadStill() {
+        guard !stillTried, !stillLoading else { return }
+        stillLoading = true
+        let url = introURL, t0 = Date()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let img = lastFrameImage(of: url)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.phase != .done else { return }
+                self.stillImage = img; self.stillTried = true; self.stillLoading = false
+                log(img == nil ? "取不到开屏最后一帧，静态背景用不了，照常放循环"
+                               : "开屏最后一帧准备好（\(img!.width)×\(img!.height)，\(Int(Date().timeIntervalSince(t0) * 1000))ms）")
+                let wasHolding = self.holdingForStill
+                if wasHolding && (img == nil || !self.config.staticBackground) {
+                    self.holdingForStill = false
+                    if !self.paused { self.player.play() }
+                }
+                self.updateStatic(fade: wasHolding ? 0 : 0.5)
+            }
+        }
+    }
+
+    /// 按设置切换：开着静态背景且开屏已放完 → 盖上最后一帧；关掉 → 恢复循环。重复调用没关系
+    func updateStatic(fade: Double) {
+        if !config.staticBackground && holdingForStill {
+            holdingForStill = false
+            if !paused { player.play() }
+        }
+        guard phase == .revealed else { return }
+        if config.staticBackground {
+            guard !isStatic, introDone else { return }
+            guard let img = stillImage else { loadStill(); return }
+            holdingForStill = false
+            enterStatic(img, fade: fade, stopAfter: fade)
+        } else if isStatic {
+            leaveStatic()
+        }
+    }
+
+    /// 盖上最后一帧；fade 秒淡入，stopAfter 秒后停掉播放器（换成空的，真正不再解码）
+    func enterStatic(_ img: CGImage, fade: Double, stopAfter: Double) {
+        isStatic = true
+        staticToken += 1
+        let token = staticToken
+        if paused { paused = false }   // 静态背景本来就不动，「暂停」用不上；关掉静态背景后循环照常放
+        stillLayer.removeAllAnimations()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        stillLayer.contents = img
+        stillLayer.contentsGravity = .resizeAspectFill   // 跟视频层一样铺满裁切
+        stillLayer.frame = playerView.bounds
+        stillLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        if stillLayer.superlayer == nil { playerView.layer!.insertSublayer(stillLayer, above: playerView.playerLayer) }
+        stillLayer.opacity = fade > 0 ? 0 : 1
+        CATransaction.commit()
+        if fade > 0 {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(fade)
+            stillLayer.opacity = 1
+            CATransaction.commit()
+        }
+        let stop = { [weak self] in
+            guard let self, self.isStatic, self.staticToken == token, self.phase != .done else { return }
+            self.rampTimer?.invalidate()
+            self.player.pause()
+            self.player.replaceCurrentItem(with: nil)   // 不只是暂停：播放项目整个拿掉，解码器释放
+            log("静态背景：停在开屏最后一帧，循环视频已停掉")
+        }
+        if stopAfter > 0 { DispatchQueue.main.asyncAfter(deadline: .now() + stopAfter) { stop() } } else { stop() }
+    }
+
+    /// 关掉静态背景：重新挂上时间线从循环开头放，画面出来后再把最后一帧淡掉（循环片头接的就是开屏片尾）
+    func leaveStatic() {
+        isStatic = false
+        staticToken += 1
+        let token = staticToken
+        log("静态背景关掉，恢复循环背景")
+        let unveil = { [weak self] in
+            guard let self, !self.isStatic, self.staticToken == token, self.phase != .done else { return }
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.3)
+            CATransaction.setCompletionBlock { [weak self] in
+                guard let self, !self.isStatic, self.staticToken == token else { return }
+                self.stillLayer.removeFromSuperlayer()
+            }
+            self.stillLayer.opacity = 0
+            CATransaction.commit()
+        }
+        guard player.currentItem == nil else {
+            // 还在淡入、播放器没停：播放器本来就在走，直接把静态图淡掉
+            if !paused { player.play() }
+            unveil(); return
+        }
+        rampTimer?.invalidate()
+        inLoopAudio = true; player.volume = 0   // 循环段静音
+        let it = AVPlayerItem(asset: timeline.asset)
+        item = it
+        observeEnd(of: it)
+        player.replaceCurrentItem(with: it)
+        player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, !self.isStatic, self.staticToken == token else { return }
+                if !self.paused { self.player.play() }
+                // 新画面真正画出来要一点时间，稍等再撤静态图，免得露出一下空白
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { unveil() }
+            }
+        }
     }
 
     /// 暂停 / 继续循环背景。只在循环背景阶段有用；开屏还在放时不让暂停
     func setPaused(_ p: Bool) {
-        guard phase == .revealed, p != paused else { return }
+        guard phase == .revealed, p != paused, !isStatic else { return }   // 静态背景时没有在放的视频
         paused = p
         if p { player.pause() } else { player.play() }
         log(p ? "暂停循环背景" : "继续播放循环背景")
@@ -643,6 +820,7 @@ final class Show {
         if phase == .revealed { overlay.alphaValue = c.residualAlpha }
         rampTimer?.invalidate()
         player.volume = inLoopAudio ? 0 : Float(c.introVolume)
+        updateStatic(fade: 0.5)   // 菜单里开关静态背景时马上切换（滑块拖动时这里什么都不做）
     }
 
     func rampVolume(to target: Float, over seconds: Double, then: (() -> Void)? = nil) {
@@ -678,6 +856,7 @@ final class Show {
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         if let o = timeObserver { player.removeTimeObserver(o) }
         if let o = volObserver { player.removeTimeObserver(o) }
+        if let o = introDoneObserver { player.removeTimeObserver(o) }
         if let o = subObserver { player.removeTimeObserver(o) }
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         let workspace = NSWorkspace.shared.notificationCenter
@@ -723,18 +902,20 @@ final class SliderRow: NSView {
 final class SettingsWindow: NSWindowController {
     let intro = NSButton(checkboxWithTitle: "打开 Antigravity 时播放开屏动画", target: nil, action: nil)
     let loop = NSButton(checkboxWithTitle: "保留循环背景", target: nil, action: nil)
+    let still = NSButton(checkboxWithTitle: "背景停在开屏最后一帧（不放循环，省电）", target: nil, action: nil)
     var rows: [SliderRow] = []
     weak var app: AppDelegate?
 
     init(app: AppDelegate) {
         self.app = app
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 360),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 390),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "Antigravity 开机动画"
         w.isReleasedWhenClosed = false
         super.init(window: w)
         intro.target = self; intro.action = #selector(toggled)
         loop.target = self; loop.action = #selector(toggled)
+        still.target = self; still.action = #selector(toggled)
         let c = app.config
         let r1 = SliderRow(title: "背景不透明度", value: c.residualAlpha, max: 0.8)
         r1.onChange = { [weak app] v in app?.update { $0.residualAlpha = v } }
@@ -748,10 +929,10 @@ final class SettingsWindow: NSWindowController {
         tip.font = .systemFont(ofSize: 11); tip.textColor = .secondaryLabelColor
         for r in rows { r.widthAnchor.constraint(equalToConstant: 260).isActive = true
                         r.heightAnchor.constraint(equalToConstant: 46).isActive = true }
-        let stack = NSStackView(views: [intro, loop] + rows + [b1, b2, b3, tip])
+        let stack = NSStackView(views: [intro, loop, still] + rows + [b1, b2, b3, tip])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
-        stack.setCustomSpacing(16, after: loop); stack.setCustomSpacing(16, after: r2)
+        stack.setCustomSpacing(16, after: still); stack.setCustomSpacing(16, after: r2)
         tip.preferredMaxLayoutWidth = 260
         w.contentView = stack
         refresh()
@@ -762,12 +943,14 @@ final class SettingsWindow: NSWindowController {
         guard let c = app?.config else { return }
         intro.state = c.playIntro ? .on : .off
         loop.state = c.loopBackground ? .on : .off
+        still.state = c.staticBackground ? .on : .off
         rows[0].slider.doubleValue = c.residualAlpha
         rows[1].slider.doubleValue = c.introVolume
         rows.forEach { $0.refreshLabel() }
     }
     @objc func toggled() {
-        app?.update { $0.playIntro = intro.state == .on; $0.loopBackground = loop.state == .on }
+        app?.update { $0.playIntro = intro.state == .on; $0.loopBackground = loop.state == .on
+                      $0.staticBackground = still.state == .on }
         app?.refreshMenu()
     }
 }
@@ -779,6 +962,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var introItem: NSMenuItem!
     var loopItem: NSMenuItem!
+    var staticItem: NSMenuItem!
     var loopNowItem: NSMenuItem!   // 开着背景时是「关掉循环背景」，没开时是「开启循环背景」
     var pauseItem: NSMenuItem!
     var alphaRow: SliderRow!
@@ -853,7 +1037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self, selector: #selector(appTerminated(_:)),
             name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         syncIcon()
-        log("常驻启动，开屏=\(config.playIntro) 循环背景=\(config.loopBackground)")
+        log("常驻启动，开屏=\(config.playIntro) 循环背景=\(config.loopBackground) 静态背景=\(config.staticBackground)")
         if CommandLine.arguments.contains("--settings") { openSettings() }
         if CommandLine.arguments.contains("--show-menu") {   // 测试/截图用：自动弹出菜单
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.statusItem.button?.performClick(nil) }
@@ -879,6 +1063,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(h1)
         introItem = item("播放开屏动画", #selector(toggleIntro), m)
         loopItem = item("保留循环背景", #selector(toggleLoop), m)
+        staticItem = item("背景停在开屏最后一帧", #selector(toggleStatic), m)
         m.addItem(.separator())
 
         alphaRow = SliderRow(title: "背景不透明度", value: config.residualAlpha, max: 0.8)
@@ -922,11 +1107,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings?.refresh()
         introItem.state = config.playIntro ? .on : .off
         loopItem.state = config.loopBackground ? .on : .off
+        staticItem.state = config.staticBackground ? .on : .off
         // 正在放（开屏或循环背景）就显示「关掉…」，没在放就显示「开启循环背景」
         let s = show.flatMap { $0.phase == .intro || $0.phase == .revealed ? $0 : nil }
         loopNowItem.title = s == nil ? "开启循环背景" : (s!.phase == .intro ? "关掉开屏动画" : "关掉循环背景")
         pauseItem.title = s?.paused == true ? "继续播放循环背景" : "暂停循环背景"
-        pauseItem.isEnabled = s?.phase == .revealed
+        pauseItem.isEnabled = s?.phase == .revealed && s?.isStatic != true   // 静态背景时没有在放的视频，不用暂停
         alphaRow.slider.doubleValue = config.residualAlpha; alphaRow.refreshLabel()
         introVolRow.slider.doubleValue = config.introVolume; introVolRow.refreshLabel()
     }
@@ -936,6 +1122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func toggleIntro() { update { $0.playIntro.toggle() }; refreshMenu(); log("开屏动画 → \(config.playIntro)") }
+    @objc func toggleStatic() { update { $0.staticBackground.toggle() }; refreshMenu(); log("静态背景 → \(config.staticBackground)") }
     @objc func toggleLoop() { update { $0.loopBackground.toggle() }; refreshMenu(); log("循环背景 → \(config.loopBackground)") }
     @objc func previewIntro() { show?.teardown(); _ = startOnCurrentWindow(withIntro: true, exitWhenDone: false) }
     @objc func previewLoop() { show?.teardown(); _ = startOnCurrentWindow(withIntro: false, exitWhenDone: false) }
@@ -1037,7 +1224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let testRepeats = args.firstIndex(of: "--repeats").flatMap { i in i + 1 < args.count ? Int(args[i + 1]) : nil }
         let repeats = min(120, max(1, testRepeats ?? 120))
         let timeline = buildTimeline(intro: withIntro ? introURL : nil, loop: loopURL, repeats: repeats)
-        let s = Show(pid: pid, target: target, config: config, withIntro: withIntro, timeline: timeline) { [weak self] finished in
+        let s = Show(pid: pid, target: target, config: config, withIntro: withIntro, timeline: timeline, introURL: introURL) { [weak self] finished in
             if self?.show === finished { self?.show = nil }
             if self?.statusItem != nil { self?.refreshMenu(); self?.syncIcon() }
             if exitWhenDone { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { exit(0) } }
