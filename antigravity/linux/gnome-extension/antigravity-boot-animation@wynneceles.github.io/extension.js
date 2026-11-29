@@ -60,6 +60,21 @@ function isMaximized(win) {
     return Boolean(win.maximized_horizontally && win.maximized_vertically);
 }
 
+function unmaximizeWindow(win) {
+    if (!win || typeof win.unmaximize !== 'function')
+        return;
+    if (win.unmaximize.length >= 1 && Meta.MaximizeFlags?.BOTH !== undefined) {
+        win.unmaximize(Meta.MaximizeFlags.BOTH);
+        return;
+    }
+    try {
+        win.unmaximize();
+    } catch (_e) {
+        if (Meta.MaximizeFlags?.BOTH !== undefined)
+            win.unmaximize(Meta.MaximizeFlags.BOTH);
+    }
+}
+
 function rectsIntersect(a, b) {
     return a.x < b.x + b.width &&
         a.x + a.width > b.x &&
@@ -93,6 +108,10 @@ export default class AntigravityBootHelperExtension extends Extension {
         this._syncIdleId = 0;
         this._syncing = false;
         this._origIsSkipTaskbar = null;
+        this._senderPids = new Map();
+        this._overlaySender = null;
+        this._dbusConn = null;
+        this._nameOwnerSubId = 0;
 
         this._installSkipTaskbarPatch();
         this._exportDbus();
@@ -120,6 +139,21 @@ export default class AntigravityBootHelperExtension extends Extension {
         this._overviewSignals = [];
 
         this._restoreSkipTaskbarPatch();
+
+        if (this._nameOwnerSubId && this._dbusConn) {
+            try {
+                this._dbusConn.signal_unsubscribe(this._nameOwnerSubId);
+            } catch (_e) {
+            }
+        }
+        this._nameOwnerSubId = 0;
+        this._dbusConn = null;
+        this._senderPids.clear();
+        this._overlayPid = 0;
+        this._overlaySender = null;
+        this._targetPid = 0;
+        this._titleHint = '';
+        this._desiredVisible = false;
 
         if (this._dbusImpl) {
             this._dbusImpl.unexport();
@@ -164,8 +198,34 @@ export default class AntigravityBootHelperExtension extends Extension {
             BUS_NAME,
             Gio.BusNameOwnerFlags.NONE,
             connection => {
+                this._dbusConn = connection;
                 if (this._dbusImpl)
                     this._dbusImpl.export(connection, OBJ_PATH);
+                if (!this._nameOwnerSubId) {
+                    this._nameOwnerSubId = connection.signal_subscribe(
+                        'org.freedesktop.DBus',
+                        'org.freedesktop.DBus',
+                        'NameOwnerChanged',
+                        '/org/freedesktop/DBus',
+                        null,
+                        Gio.DBusSignalFlags.NONE,
+                        (_conn, _sender, _path, _iface, _signal, params) => {
+                            const [name, _oldOwner, newOwner] = params.deepUnpack();
+                            if (newOwner !== '')
+                                return;
+                            this._senderPids.delete(name);
+                            if (this._overlaySender && name === this._overlaySender) {
+                                this._disconnectTarget();
+                                this._disconnectOverlay();
+                                this._overlayPid = 0;
+                                this._overlaySender = null;
+                                this._targetPid = 0;
+                                this._titleHint = '';
+                                this._desiredVisible = false;
+                            }
+                        }
+                    );
+                }
             },
             null,
             null
@@ -188,7 +248,7 @@ export default class AntigravityBootHelperExtension extends Extension {
                 if (!win)
                     return;
                 const title = win.get_title() || '';
-                if (title === this._overlayTitle) {
+                if (this._overlayPid > 0 && win.get_pid() === this._overlayPid && title === OVERLAY_DEFAULT_TITLE) {
                     this._attachOverlayWindow(win);
                     this._syncOverlayNow();
                     return;
@@ -256,6 +316,12 @@ export default class AntigravityBootHelperExtension extends Extension {
             if (this._trackedOverlay._agbaSkipTaskbar)
                 delete this._trackedOverlay._agbaSkipTaskbar;
             try {
+                const overlayActor = this._trackedOverlay.get_compositor_private?.();
+                if (overlayActor && !overlayActor.visible)
+                    overlayActor.show();
+            } catch (_e) {
+            }
+            try {
                 this._trackedOverlay.unmake_above();
             } catch (_e) {
             }
@@ -275,7 +341,7 @@ export default class AntigravityBootHelperExtension extends Extension {
         if (!win)
             return false;
         const title = win.get_title() || '';
-        if (title === this._overlayTitle)
+        if (title === OVERLAY_DEFAULT_TITLE || title === this._overlayTitle)
             return true;
         const wmClass = (win.get_wm_class() || '').toLowerCase();
         if (wmClass.includes('boot-animation') ||
@@ -295,12 +361,14 @@ export default class AntigravityBootHelperExtension extends Extension {
     }
 
     _findOverlayWindow() {
+        if (this._overlayPid <= 0)
+            return null;
         for (const actor of global.get_window_actors()) {
             const win = actor.get_meta_window?.();
             if (!win)
                 continue;
             const title = win.get_title() || '';
-            if (title === this._overlayTitle && (!this._overlayPid || win.get_pid() === this._overlayPid))
+            if (title === OVERLAY_DEFAULT_TITLE && win.get_pid() === this._overlayPid)
                 return win;
         }
         return null;
@@ -316,32 +384,17 @@ export default class AntigravityBootHelperExtension extends Extension {
         for (let i = 0; i < actors.length; i++) {
             const actor = actors[i];
             const win = actor.get_meta_window?.();
-            if (!win || !this._isNormalAppWindow(win))
-                continue;
-            const title = win.get_title() || '';
-            if (title === this._overlayTitle)
+            if (!this._isAntigravityWindow(win))
                 continue;
             if (win.minimized || !actor.visible)
                 continue;
             if (!win.located_on_workspace(activeWs))
                 continue;
-
-            if (titleHint) {
-                if (!title.toLowerCase().includes(titleHint.toLowerCase()))
-                    continue;
-            } else {
-                if (this._isOwnAppWindow(win))
-                    continue;
-                const wmClass = (win.get_wm_class() || '').toLowerCase();
-                const wpid = win.get_pid();
-                const isAg = wmClass.includes('antigravity');
-                if (pid > 0) {
-                    if (wpid !== pid && !isAg)
-                        continue;
-                } else if (!isAg) {
-                    continue;
-                }
-            }
+            if (pid > 0 && win.get_pid() !== pid)
+                continue;
+            const title = win.get_title() || '';
+            if (titleHint && !title.toLowerCase().includes(titleHint.toLowerCase()))
+                continue;
 
             const rect = win.get_frame_rect();
             if (rect.width < 200 || rect.height < 160)
@@ -461,7 +514,7 @@ export default class AntigravityBootHelperExtension extends Extension {
                 overlayWin.change_workspace(targetWs);
 
             if (isMaximized(overlayWin) && !info.maximized)
-                overlayWin.unmaximize();
+                unmaximizeWindow(overlayWin);
 
             const oRect = overlayWin.get_frame_rect();
             if (oRect.x !== info.rect.x || oRect.y !== info.rect.y ||
@@ -501,6 +554,45 @@ export default class AntigravityBootHelperExtension extends Extension {
         }
     }
 
+    _resolveCallerPid(invocation, callback) {
+        const sender = invocation.get_sender();
+        if (!sender) {
+            callback(0);
+            return;
+        }
+        if (this._senderPids.has(sender)) {
+            callback(this._senderPids.get(sender));
+            return;
+        }
+        const conn = invocation.get_connection();
+        conn.call(
+            'org.freedesktop.DBus',
+            '/org/freedesktop/DBus',
+            'org.freedesktop.DBus',
+            'GetConnectionUnixProcessID',
+            new GLib.Variant('(s)', [sender]),
+            new GLib.VariantType('(u)'),
+            Gio.DBusCallFlags.NONE,
+            500,
+            null,
+            (bus, res) => {
+                if (!this._dbusImpl) {
+                    invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'Extension disabled');
+                    return;
+                }
+                let pid = 0;
+                try {
+                    pid = bus.call_finish(res).deepUnpack()[0];
+                } catch (_e) {
+                    pid = 0;
+                }
+                if (pid > 0)
+                    this._senderPids.set(sender, pid);
+                callback(pid);
+            }
+        );
+    }
+
     Ping() {
         return true;
     }
@@ -509,7 +601,6 @@ export default class AntigravityBootHelperExtension extends Extension {
         const info = this._findTargetInfo(pid, titleHint);
         if (!info)
             return JSON.stringify({ found: false });
-        this._attachTargetWindow(info.win);
         return JSON.stringify({
             found: true,
             id: info.wid,
@@ -525,34 +616,96 @@ export default class AntigravityBootHelperExtension extends Extension {
         });
     }
 
-    AttachOverlay(overlayPid, overlayTitle, targetPid, titleHint) {
-        this._overlayPid = overlayPid;
-        this._overlayTitle = overlayTitle || OVERLAY_DEFAULT_TITLE;
-        this._targetPid = targetPid || 0;
-        this._titleHint = titleHint || '';
-        this._desiredVisible = true;
-        this._syncOverlayNow();
-    }
-
-    SyncOverlay(overlayTitle, targetPid, titleHint, visible) {
-        if (overlayTitle)
-            this._overlayTitle = overlayTitle;
-        if (targetPid !== undefined)
+    AttachOverlayAsync([overlayPid, overlayTitle, targetPid, titleHint], invocation) {
+        this._resolveCallerPid(invocation, callerPid => {
+            if (!this._dbusImpl) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'Extension disabled');
+                return;
+            }
+            if (callerPid <= 0) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Cannot verify caller PID');
+                return;
+            }
+            if (overlayPid > 0 && overlayPid !== callerPid) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'overlayPid mismatch');
+                return;
+            }
+            if (overlayTitle && overlayTitle !== OVERLAY_DEFAULT_TITLE) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Invalid overlayTitle');
+                return;
+            }
+            if (this._overlayPid > 0 && this._overlayPid !== callerPid) {
+                const activeOverlay = this._trackedOverlay || this._findOverlayWindow();
+                if (activeOverlay) {
+                    invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Overlay owned by another process');
+                    return;
+                }
+                this._disconnectTarget();
+                this._disconnectOverlay();
+            }
+            this._overlayPid = callerPid;
+            this._overlaySender = invocation.get_sender();
+            this._overlayTitle = OVERLAY_DEFAULT_TITLE;
             this._targetPid = targetPid || 0;
-        if (titleHint !== undefined)
             this._titleHint = titleHint || '';
-        this._desiredVisible = Boolean(visible);
-        this._syncOverlayNow();
+            this._desiredVisible = true;
+            this._syncOverlayNow();
+            invocation.return_value(null);
+        });
     }
 
-    DetachOverlay(overlayTitle) {
-        if (overlayTitle && overlayTitle !== this._overlayTitle)
-            return;
-        this._targetPid = 0;
-        this._titleHint = '';
-        this._desiredVisible = false;
-        this._disconnectTarget();
-        this._disconnectOverlay();
+    SyncOverlayAsync([overlayTitle, targetPid, titleHint, visible], invocation) {
+        this._resolveCallerPid(invocation, callerPid => {
+            if (!this._dbusImpl) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'Extension disabled');
+                return;
+            }
+            if (callerPid <= 0 || this._overlayPid <= 0 || callerPid !== this._overlayPid) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Not overlay owner');
+                return;
+            }
+            if (overlayTitle && overlayTitle !== OVERLAY_DEFAULT_TITLE) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Invalid overlayTitle');
+                return;
+            }
+            this._overlayTitle = OVERLAY_DEFAULT_TITLE;
+            if (targetPid !== undefined)
+                this._targetPid = targetPid || 0;
+            if (titleHint !== undefined)
+                this._titleHint = titleHint || '';
+            this._desiredVisible = Boolean(visible);
+            this._syncOverlayNow();
+            invocation.return_value(null);
+        });
+    }
+
+    DetachOverlayAsync([overlayTitle], invocation) {
+        this._resolveCallerPid(invocation, callerPid => {
+            if (!this._dbusImpl) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', 'Extension disabled');
+                return;
+            }
+            if (this._overlayPid === 0) {
+                invocation.return_value(null);
+                return;
+            }
+            if (callerPid <= 0 || callerPid !== this._overlayPid) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Not overlay owner');
+                return;
+            }
+            if (overlayTitle && overlayTitle !== OVERLAY_DEFAULT_TITLE) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Invalid overlayTitle');
+                return;
+            }
+            this._overlayPid = 0;
+            this._overlaySender = null;
+            this._targetPid = 0;
+            this._titleHint = '';
+            this._desiredVisible = false;
+            this._disconnectTarget();
+            this._disconnectOverlay();
+            invocation.return_value(null);
+        });
     }
 
     GetOverlayState() {
