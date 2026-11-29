@@ -1468,7 +1468,7 @@ namespace DeepSeekBootAnimation
         // WPF 的视频播放器（底层是 Windows Media Player）放视频时会一直告诉系统「有人在看视频」，显示器到点也不熄。
         // 循环背景只是装饰：没人操作够久就自动暂停（画面停在当前帧），播放器不放了系统才按电源设置熄屏；一碰键盘鼠标马上接着放。
         // 用户自己点的暂停不受影响，回来也不会被自动接着放
-        public static double IdlePauseFraction = 0.5;   // 没人操作到「关显示器时间」的这个比例就暂停（至少 30 秒）
+        public static int IdlePauseLeadSec = 15;   // 离「关显示器时间」还剩这么多秒没人操作就暂停；熄屏时间不到 1 分钟时改为过一半就暂停
         bool idlePaused;
         long nextIdleCheckMs, nextPowerReadMs;
         int displayOffSec;
@@ -1480,7 +1480,7 @@ namespace DeepSeekBootAnimation
             if (now >= nextPowerReadMs) { displayOffSec = Native.DisplayOffAfterSec(); nextPowerReadMs = now + 60000; }
             long idle = Native.IdleMs();
             if (idle < 0) return;
-            long limit = Math.Max(30000L, (long)(displayOffSec * 1000.0 * IdlePauseFraction));
+            long limit = displayOffSec >= 60 ? (displayOffSec - IdlePauseLeadSec) * 1000L : displayOffSec * 500L;
             if (idlePaused)
             {
                 if (!paused) { idlePaused = false; return; }                   // 被别的路子接着放了
