@@ -282,7 +282,8 @@ namespace DeepSeekBootAnimation
         public const int GWL_EXSTYLE = -20, GWLP_HWNDPARENT = -8;
         public const long WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x8000000, WS_EX_APPWINDOW = 0x40000;
         public const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOZORDER = 4, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40, SWP_NOOWNERZORDER = 0x200;
-        public const uint LWA_ALPHA = 2, GW_OWNER = 4;
+        public const uint LWA_ALPHA = 2, GW_OWNER = 4, GW_HWNDPREV = 3;
+        public const long WS_EX_TOPMOST = 0x8;
 
         public static long GetLong(IntPtr h, int i) { return IntPtr.Size == 8 ? GetWindowLongPtr64(h, i).ToInt64() : GetWindowLong32(h, i); }
         public static void SetLong(IntPtr h, int i, long v)
@@ -647,6 +648,7 @@ namespace DeepSeekBootAnimation
             EnsureOverlayStyle(true); // WPF 显示窗口时会重写扩展样式，显示后再补一次
             if (top != null) top.Show();
             Follow(true);
+            StackAboveTarget(); // #16：刚显示出来的浮层在所有普通窗口最上面，挪回目标窗口正上方
             long st = Native.GetLong(overlayH, Native.GWL_EXSTYLE);
             Log.W("浮层样式 0x" + st.ToString("X") + " layered=" + ((st & Native.WS_EX_LAYERED) != 0 ? 1 : 0) + " mode=" + Dev.OverlayMode);
 
@@ -1239,6 +1241,22 @@ namespace DeepSeekBootAnimation
             int cmd = show ? 4 /*SW_SHOWNOACTIVATE*/ : 0 /*SW_HIDE*/;
             if (overlayH != IntPtr.Zero) Native.ShowWindow(overlayH, cmd);
             if (topH != IntPtr.Zero) Native.ShowWindow(topH, cmd);
+            if (show) StackAboveTarget(); // #16：重新显示也会被放到最上面
+        }
+
+        /// 把浮层挪到目标窗口正上方（只改前后顺序，不动位置、不抢焦点）。
+        /// #16：浮层新建或重新显示时，Windows 会把它放到所有普通窗口的最上面。设成附属窗口只保证它在目标窗口之上、不保证紧挨着，
+        /// 所以目标窗口被别的窗口（比如另一个开机动画的目标窗口）压着时，浮层会盖到那个窗口上面，直到点一下窗口、系统重排才回去
+        void StackAboveTarget()
+        {
+            if (overlayH == IntPtr.Zero || !Native.IsWindow(Target.Hwnd)) return;
+            IntPtr prev = Native.GetWindow(Target.Hwnd, Native.GW_HWNDPREV);   // 紧挨在目标窗口上面的那个窗口
+            if (prev == overlayH) return;                                       // 已经紧贴着
+            // 上面是置顶窗口（目标自己不是）：目标就是普通窗口里最上面的，浮层放到普通窗口最上面即可；插到置顶窗口后面会把浮层也变成置顶
+            if (prev != IntPtr.Zero && (Native.GetLong(prev, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) != 0
+                && (Native.GetLong(Target.Hwnd, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) == 0) prev = IntPtr.Zero;
+            // 插到 prev 后面 = 紧贴在目标窗口上面；prev 为 0 时就是 HWND_TOP。不带 NOOWNERZORDER 的话目标窗口会被一起拽上来
+            Native.SetWindowPos(overlayH, prev, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
         }
 
         /// 分层（整窗半透明）+ 不出现在任务栏 + 不抢焦点；透出后再加点击穿透。被冲掉就补回来
