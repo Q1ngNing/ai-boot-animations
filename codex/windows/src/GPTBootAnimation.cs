@@ -299,7 +299,7 @@ namespace GPTBootAnimation
         public static long IdleMs()
         {
             var li = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
-            if (!GetLastInputInfo(ref li)) return 0;
+            if (!GetLastInputInfo(ref li)) return -1;   // 读不到：调用方当作不知道，不暂停也不恢复
             return unchecked((uint)Environment.TickCount - li.dwTime);
         }
 
@@ -829,6 +829,7 @@ namespace GPTBootAnimation
         {
             var m = s as MediaElement;
             if (m == null || m != activeLoop || phase == Phase.Done) return; // 已经换下去的、或已经重建掉的旧播放器，不理它
+            if (paused) return; // 暂停期间迟到的放完通知不接棒；继续播放后看门狗发现停在最后一帧会手动接上
             SwapLoop(m, OtherLoop(m));
         }
 
@@ -1470,18 +1471,20 @@ namespace GPTBootAnimation
             nextIdleCheckMs = now + 1000;
             if (now >= nextPowerReadMs) { displayOffSec = Native.DisplayOffAfterSec(); nextPowerReadMs = now + 60000; }
             long idle = Native.IdleMs();
+            if (idle < 0) return;
             long limit = Math.Max(30000L, (long)(displayOffSec * 1000.0 * IdlePauseFraction));
             if (idlePaused)
             {
                 if (!paused) { idlePaused = false; return; }                   // 被别的路子接着放了
                 if (displayOffSec > 0 && idle >= limit) return;                  // 还是没人
                 idlePaused = false;
-                Log.W("有人操作了，自动接着放循环背景");
+                Log.W(displayOffSec > 0 ? "有人操作了，自动接着放循环背景" : "关显示器改成了「从不」，自动接着放循环背景");
                 SetPaused(false);
                 return;
             }
-            if (displayOffSec <= 0 || idle < limit || paused || phase != Phase.Revealed || !introGone) return;
-            if (retiring != null || swapFrom != null || pendingAt > 0) return;  // 正在重建 / 接缝，等它弄完下一秒再说
+            if (displayOffSec <= 0 || idle < limit || paused || phase != Phase.Revealed || !introGone || waitFrame) return;
+            // 正在重建 / 接缝时旧播放器还在放、暂停管不到它，等弄完下一秒再说。等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后
+            if (retiring != null || swapFrom != null) return;
             Log.W("已 " + (idle / 1000) + " 秒没人操作（系统 " + displayOffSec + " 秒不操作关显示器），自动暂停循环背景，不挡熄屏");
             SetPaused(true);
             idlePaused = paused;
