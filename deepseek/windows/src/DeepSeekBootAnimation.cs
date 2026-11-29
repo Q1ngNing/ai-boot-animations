@@ -823,12 +823,12 @@ namespace DeepSeekBootAnimation
         bool Busy()
         {
             if (!introGone || alphaDur >= 0 || volDur >= 0 || swapFrom != null || handTo != null || retiring != null || (pendingAt > 0 && !paused && !hidden) || waitFrame) return true;
-            if (overlapLoop && activeLoop != null && !paused && activeLoop.NaturalDuration.HasTimeSpan)
+            if (overlapLoop && activeLoop != null && !paused && !hidden && activeLoop.NaturalDuration.HasTimeSpan)
             {
                 double half = activeLoop.NaturalDuration.TimeSpan.TotalSeconds / 2, pos = activeLoop.Position.TotalSeconds;
                 if (pos >= half - handLead - 0.3) return true;
             }
-            if (!overlapLoop && activeLoop != null && activeLoop.NaturalDuration.HasTimeSpan
+            if (!overlapLoop && activeLoop != null && !paused && !hidden && activeLoop.NaturalDuration.HasTimeSpan
                 && activeLoop.Position.TotalSeconds >= activeLoop.NaturalDuration.TimeSpan.TotalSeconds - 0.3) return true;
             return Dev.LoopCutSec > 0;
         }
@@ -1665,7 +1665,7 @@ namespace DeepSeekBootAnimation
             if (!p && active != 0)
             {
                 Log.W("用户手动继续：" + AutoWhyText(active) + "这个原因先不管，等它消失后再出现才重新自动暂停");
-                autoMuted |= active;
+                autoMuted |= active & ~AutoHidden;   // 「窗口看不见」不让手动继续压掉：看不见时在后台放也白放
             }
             ApplyPause(true);
         }
