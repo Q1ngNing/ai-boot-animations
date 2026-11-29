@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(SRC_DIR))
@@ -17,13 +22,17 @@ sys.path.insert(0, str(SRC_DIR))
 import cairo  # noqa: E402
 from config import Config  # noqa: E402
 from icon import render_sni_pixmaps, write_png  # noqa: E402
-from player import _set_surface_input_region  # noqa: E402
+from media import ResolvedMedia, find_ffmpeg  # noqa: E402
+from player import Phase, Show, _set_surface_input_region  # noqa: E402
 from subtitles import compute_font_size, render_subtitle_to_png  # noqa: E402
 from tray import TrayIcon  # noqa: E402
 from window_tracker import (  # noqa: E402
+    BaseTracker,
     FallbackTracker,
     GnomeWaylandTracker,
+    HyprlandTracker,
     ProcessWatcher,
+    TargetWindow,
     X11Tracker,
     find_antigravity_pids,
     is_antigravity_main_process,
@@ -147,6 +156,183 @@ class ShellScriptTests(unittest.TestCase):
             script = linux_dir / name
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+        if shutil.which("dash"):
+            res = subprocess.run(
+                ["dash", "-n", str(linux_dir / "antigravity-boot-animation")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"dash: {res.stderr}")
+        if shutil.which("node"):
+            res_kwin = subprocess.run(
+                ["node", "--check", str(linux_dir / "kwin-script" / "tracker.js")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_kwin.returncode, 0, res_kwin.stderr)
+            ext_path = linux_dir / "gnome-extension" / "antigravity-boot-animation@wynneceles.github.io" / "extension.js"
+            res_ext = subprocess.run(
+                ["node", "--check", "--input-type=module"],
+                input=ext_path.read_text(encoding="utf-8"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ext.returncode, 0, res_ext.stderr)
+
+    def test_extension_js_security_and_compat_invariants(self) -> None:
+        linux_dir = Path(__file__).resolve().parent.parent
+        ext_js = (
+            linux_dir
+            / "gnome-extension"
+            / "antigravity-boot-animation@wynneceles.github.io"
+            / "extension.js"
+        ).read_text(encoding="utf-8")
+        self.assertIn("GetConnectionUnixProcessID", ext_js)
+        self.assertIn("AttachOverlayAsync", ext_js)
+        self.assertIn("SyncOverlayAsync", ext_js)
+        self.assertIn("DetachOverlayAsync", ext_js)
+        self.assertIn("Meta.MaximizeFlags", ext_js)
+        self.assertIn("unmaximizeWindow", ext_js)
+        self.assertIn("overlayActor.show()", ext_js)
+        # _findTargetInfo must validate _isAntigravityWindow before applying titleHint
+        find_block = ext_js.split("_findTargetInfo(pid, titleHint) {", 1)[1].split("_attachTargetWindow(", 1)[0]
+        self.assertLess(find_block.index("this._isAntigravityWindow(win)"), find_block.index("titleHint"))
+        # GetTarget must be read-only
+        get_target_block = ext_js.split("GetTarget(pid, titleHint) {", 1)[1].split("AttachOverlayAsync(", 1)[0]
+        self.assertNotIn("_attachTargetWindow", get_target_block)
+
+    def test_kwin_tracker_js_behavior(self) -> None:
+        if not shutil.which("node"):
+            self.skipTest("node not available")
+        tracker_js = Path(__file__).resolve().parent.parent / "kwin-script" / "tracker.js"
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+function makeSignal() {
+    const handlers = [];
+    return {
+        connect(fn) { handlers.push(fn); },
+        emit(...args) { for (const h of handlers) h(...args); },
+    };
+}
+
+function makeWin(opts) {
+    return Object.assign({
+        caption: "",
+        resourceClass: "",
+        pid: 0,
+        internalId: "w",
+        minimized: false,
+        deleted: false,
+        skipTaskbar: false,
+        onAllDesktops: false,
+        desktops: [1],
+        fullScreen: false,
+        maximizeMode: 0,
+        keepAbove: false,
+        frameGeometry: { x: 0, y: 0, width: 1000, height: 700 },
+        frameGeometryChanged: makeSignal(),
+        minimizedChanged: makeSignal(),
+        desktopsChanged: makeSignal(),
+        closed: makeSignal(),
+    }, opts);
+}
+
+const target = makeWin({
+    internalId: "t1",
+    pid: 1111,
+    resourceClass: "antigravity",
+    caption: "Antigravity",
+    frameGeometry: { x: 100, y: 80, width: 1200, height: 800 },
+});
+const overlay = makeWin({
+    internalId: "o1",
+    pid: 2222,
+    caption: "AntigravityBootAnimationOverlay",
+    frameGeometry: { x: 0, y: 0, width: 400, height: 300 },
+});
+const other = makeWin({
+    internalId: "other1",
+    pid: 3333,
+    resourceClass: "firefox",
+    caption: "Firefox",
+    frameGeometry: { x: 50, y: 50, width: 1500, height: 1000 },
+});
+
+const workspace = {
+    currentDesktop: 1,
+    activeWindow: target,
+    stackingOrder: [other, target, overlay],
+    windowList() { return [other, target, overlay]; },
+    windowAdded: makeSignal(),
+    windowRemoved: makeSignal(),
+    windowActivated: makeSignal(),
+    currentDesktopChanged: makeSignal(),
+    stackingOrderChanged: makeSignal(),
+};
+
+const reports = [];
+function callDBus(_bus, _path, _iface, method, payload) {
+    if (method === "ReportTarget")
+        reports.push(JSON.parse(payload));
+}
+
+const code = fs.readFileSync(process.argv[1], "utf8");
+vm.runInNewContext(code, { workspace, callDBus, KWin: {} });
+
+// 1. Initial sync: target found, overlay aligned, keepAbove = true
+assert.strictEqual(reports.length, 1);
+assert.strictEqual(reports[0].found, true);
+assert.deepStrictEqual(
+    [overlay.frameGeometry.x, overlay.frameGeometry.y, overlay.frameGeometry.width, overlay.frameGeometry.height],
+    [100, 80, 1200, 800]
+);
+assert.strictEqual(overlay.keepAbove, true);
+
+// 2. Move/resize target: overlay follows
+target.frameGeometry = { x: 220, y: 140, width: 1100, height: 750 };
+target.frameGeometryChanged.emit();
+assert.strictEqual(reports[reports.length - 1].x, 220);
+assert.strictEqual(overlay.frameGeometry.x, 220);
+assert.strictEqual(overlay.frameGeometry.width, 1100);
+
+// 3. Another window covers & activates above target: overlay drops keepAbove
+workspace.activeWindow = other;
+workspace.stackingOrder = [target, overlay, other];
+workspace.stackingOrderChanged.emit();
+assert.strictEqual(overlay.keepAbove, false);
+assert.strictEqual(reports[reports.length - 1].fullyCovered, true);
+
+// 4. Target restored on top, then minimized -> found: false
+workspace.activeWindow = target;
+workspace.stackingOrder = [other, target, overlay];
+workspace.stackingOrderChanged.emit();
+assert.strictEqual(overlay.keepAbove, true);
+target.minimized = true;
+target.minimizedChanged.emit();
+assert.strictEqual(reports[reports.length - 1].found, false);
+assert.strictEqual(overlay.keepAbove, false);
+
+// 5. Unminimized, then switch to desktop 2 -> found: false
+target.minimized = false;
+target.minimizedChanged.emit();
+assert.strictEqual(reports[reports.length - 1].found, true);
+workspace.currentDesktop = 2;
+workspace.currentDesktopChanged.emit();
+assert.strictEqual(reports[reports.length - 1].found, false);
+
+// 6. Switch back to desktop 1, then close target -> found: false
+workspace.currentDesktop = 1;
+workspace.currentDesktopChanged.emit();
+assert.strictEqual(reports[reports.length - 1].found, true);
+target.deleted = true;
+target.closed.emit();
+assert.strictEqual(reports[reports.length - 1].found, false);
+"""
+        res = subprocess.run(["node", "-e", harness, str(tracker_js)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
 
 
 class TrayAndX11Tests(unittest.TestCase):
@@ -351,7 +537,6 @@ class MainArgsAndTrayLifecycleTests(unittest.TestCase):
 
     def test_gnome_target_appeared_ignores_own_pid(self) -> None:
         import main as agba_main
-        from window_tracker import TargetWindow
 
         with tempfile.TemporaryDirectory() as tmp:
             old_cfg = os.environ.get("XDG_CONFIG_HOME")
@@ -361,6 +546,8 @@ class MainArgsAndTrayLifecycleTests(unittest.TestCase):
             ctrl = None
             try:
                 ctrl = agba_main.Controller(agba_main.parse_args(["--no-tray"]))
+                # Tracker must not be created (nor KWin script loaded) before single-instance check
+                self.assertIsNone(ctrl.tracker)
                 started: list[TargetWindow] = []
                 ctrl._start_show = lambda target, **kwargs: started.append(target)
                 ctrl._on_gnome_target_appeared(
@@ -368,7 +555,7 @@ class MainArgsAndTrayLifecycleTests(unittest.TestCase):
                 )
                 self.assertEqual(started, [])
             finally:
-                if ctrl is not None:
+                if ctrl is not None and ctrl.tracker is not None:
                     ctrl.tracker.close()
                 if old_cfg is None:
                     os.environ.pop("XDG_CONFIG_HOME", None)
@@ -387,6 +574,528 @@ class MainArgsAndTrayLifecycleTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("antigravitybootanimation", ext_js)
         self.assertIn("wynneceles", ext_js)
+
+    def test_watch_interval_idle_and_active(self) -> None:
+        import main as agba_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg = os.environ.get("XDG_CONFIG_HOME")
+            old_state = os.environ.get("XDG_STATE_HOME")
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            os.environ["XDG_STATE_HOME"] = tmp
+            ctrl = None
+            try:
+                ctrl = agba_main.Controller(agba_main.parse_args(["--no-tray"]))
+                ctrl.tracker = FallbackTracker("fallback")
+                with mock.patch.object(ctrl.watcher, "poll", return_value=([], False)):
+                    ctrl.watcher.active_pids = set()
+                    ctrl._watch_tick()
+                    self.assertEqual(ctrl._watch_interval_ms, agba_main._WATCH_IDLE_MS)
+                    ctrl.watcher.active_pids = {4321}
+                    ctrl._watch_tick()
+                    self.assertEqual(ctrl._watch_interval_ms, agba_main._WATCH_ACTIVE_MS)
+                # Fallback mode must never auto-launch full-screen overlay when antigravity launches
+                with (
+                    mock.patch.object(ctrl.watcher, "poll", return_value=([4321], False)),
+                    mock.patch.object(ctrl, "_wait_and_start") as wait_start,
+                ):
+                    ctrl.watcher.active_pids = {4321}
+                    ctrl._watch_tick()
+                    wait_start.assert_not_called()
+            finally:
+                if ctrl is not None:
+                    ctrl.quit()
+                if old_cfg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_cfg
+                if old_state is None:
+                    os.environ.pop("XDG_STATE_HOME", None)
+                else:
+                    os.environ["XDG_STATE_HOME"] = old_state
+
+    def test_controller_uninstall_uses_bash_and_notifies(self) -> None:
+        import main as agba_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg = os.environ.get("XDG_CONFIG_HOME")
+            old_state = os.environ.get("XDG_STATE_HOME")
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            os.environ["XDG_STATE_HOME"] = tmp
+            ctrl = None
+            try:
+                ctrl = agba_main.Controller(agba_main.parse_args(["--no-tray"]))
+                done_ev = threading.Event()
+                recorded: dict = {}
+
+                def fake_run(cmd, **_kwargs):
+                    recorded["cmd"] = cmd
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                def fake_notify(title, body, urgent=False):
+                    recorded["notify"] = (title, body, urgent)
+                    return True
+
+                def fake_quit():
+                    recorded["quit"] = True
+                    done_ev.set()
+
+                ctrl._notify_desktop = fake_notify
+                ctrl.quit = fake_quit
+                with (
+                    mock.patch("main.subprocess.run", side_effect=fake_run),
+                    mock.patch("main.GLib.idle_add", side_effect=lambda fn, *a: (fn(*a), 1)[1]),
+                ):
+                    ctrl.uninstall()
+                    self.assertTrue(done_ev.wait(timeout=3.0))
+
+                self.assertTrue(Path(recorded["cmd"][0]).name == "bash")
+                self.assertIn("--from-app", recorded["cmd"])
+                self.assertIn("--skip-pid", recorded["cmd"])
+                self.assertIn("已卸载", recorded["notify"][0])
+                self.assertFalse(recorded["notify"][2])
+                self.assertTrue(recorded["quit"])
+            finally:
+                if old_cfg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_cfg
+                if old_state is None:
+                    os.environ.pop("XDG_STATE_HOME", None)
+                else:
+                    os.environ["XDG_STATE_HOME"] = old_state
+
+
+class InstallerAndUninstallerTests(unittest.TestCase):
+    @staticmethod
+    def _extract_fn(script_path: Path, fn_name: str) -> str:
+        lines = script_path.read_text(encoding="utf-8").splitlines()
+        out: list[str] = []
+        capturing = False
+        for line in lines:
+            if line.startswith(f"{fn_name}()"):
+                capturing = True
+            if capturing:
+                out.append(line)
+                if line == "}":
+                    break
+        return "\n".join(out)
+
+    def test_update_gsettings_ext_list_never_clears_on_error(self) -> None:
+        linux_dir = Path(__file__).resolve().parent.parent
+        for script_name in ("install.sh", "uninstall.sh"):
+            fn_src = self._extract_fn(linux_dir / script_name, "update_gsettings_ext_list")
+            self.assertIn("ast.literal_eval", fn_src)
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                set_log = tmp_path / "set_calls.log"
+                fake_gs = tmp_path / "fake-gsettings"
+                fake_gs.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "if [ \"$1\" = \"get\" ]; then\n"
+                    "  if [ \"${FAKE_GS_MODE:-}\" = \"fail\" ]; then\n"
+                    "    echo \"dconf error\" >&2\n"
+                    "    exit 1\n"
+                    "  elif [ \"${FAKE_GS_MODE:-}\" = \"bad\" ]; then\n"
+                    "    echo \"corrupted {not_a_list\"\n"
+                    "    exit 0\n"
+                    "  elif [ \"${FAKE_GS_MODE:-}\" = \"nonlist\" ]; then\n"
+                    "    echo \"123\"\n"
+                    "    exit 0\n"
+                    "  else\n"
+                    "    echo \"['existing-a@ext', 'existing-b@ext']\"\n"
+                    "    exit 0\n"
+                    "  fi\n"
+                    "elif [ \"$1\" = \"set\" ]; then\n"
+                    f"  printf '%s\\n' \"$*\" >> {json.dumps(str(set_log))}\n"
+                    "  exit 0\n"
+                    "fi\n",
+                    encoding="utf-8",
+                )
+                fake_gs.chmod(0o755)
+                for bad_mode in ("fail", "bad", "nonlist"):
+                    set_log.unlink(missing_ok=True)
+                    env = os.environ.copy()
+                    env["FAKE_GS_MODE"] = bad_mode
+                    cmd = [
+                        "bash",
+                        "-c",
+                        f"set -euo pipefail\nPY_BIN={json.dumps(sys.executable)}\n"
+                        f"GSETTINGS_BIN={json.dumps(str(fake_gs))}\n"
+                        f"{fn_src}\n"
+                        "update_gsettings_ext_list enabled-extensions add antigravity-boot-animation@wynneceles.github.io\n",
+                    ]
+                    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                    self.assertNotEqual(res.returncode, 0, f"{script_name} {bad_mode} should fail")
+                    self.assertFalse(set_log.exists(), f"{script_name} {bad_mode} called gsettings set!")
+                    self.assertIn("跳过写入", res.stderr)
+
+                # Valid list must preserve existing extensions on add
+                set_log.unlink(missing_ok=True)
+                res_ok = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        f"set -euo pipefail\nPY_BIN={json.dumps(sys.executable)}\n"
+                        f"GSETTINGS_BIN={json.dumps(str(fake_gs))}\n"
+                        f"{fn_src}\n"
+                        "update_gsettings_ext_list enabled-extensions add antigravity-boot-animation@wynneceles.github.io\n",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+                written = set_log.read_text(encoding="utf-8")
+                self.assertIn("existing-a@ext", written)
+                self.assertIn("existing-b@ext", written)
+                self.assertIn("antigravity-boot-animation@wynneceles.github.io", written)
+
+    def test_install_and_uninstall_isolated_spaces_quotes_and_restore(self) -> None:
+        sys_gsettings = shutil.which("gsettings", path="/usr/bin:/usr/local/bin:/bin") or shutil.which("gsettings")
+        if not (shutil.which("dbus-run-session") and sys_gsettings):
+            self.skipTest("dbus-run-session or system gsettings unavailable")
+        ffmpeg_exe = find_ffmpeg()
+        if not ffmpeg_exe:
+            self.skipTest("ffmpeg unavailable for tiny test video generation")
+
+        linux_dir = Path(__file__).resolve().parent.parent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home_dir = base / "my 'quoted' home"
+            home_dir.mkdir(parents=True)
+            intro_mp4 = base / "intro.mp4"
+            loop_mp4 = base / "loop.mp4"
+            subprocess.run(
+                [
+                    ffmpeg_exe, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.2",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+                    "-t", "0.2", "-c:v", "libx264", "-c:a", "aac", str(intro_mp4),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    ffmpeg_exe, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.2",
+                    "-c:v", "libx264", str(loop_mp4),
+                ],
+                check=True,
+            )
+
+            custom_py_dir = base / "custom_py_bin"
+            custom_py_dir.mkdir()
+            custom_py = custom_py_dir / "python3"
+            custom_py.symlink_to(sys.executable)
+
+            xdg_data = home_dir / ".local" / "share"
+            xdg_cfg = home_dir / ".config"
+            xdg_cache = home_dir / ".cache"
+            xdg_state = home_dir / ".local" / "state"
+
+            env = os.environ.copy()
+            env["HOME"] = str(home_dir)
+            env["XDG_DATA_HOME"] = str(xdg_data)
+            env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+            env["XDG_CACHE_HOME"] = str(xdg_cache)
+            env["XDG_STATE_HOME"] = str(xdg_state)
+            env["WAYLAND_DISPLAY"] = "wayland-0"
+            env["XDG_CURRENT_DESKTOP"] = "ubuntu:GNOME"
+            env["AGBA_FFMPEG"] = ffmpeg_exe
+            env["AGBA_PYTHON"] = sys.executable
+
+            gs = json.dumps(sys_gsettings)
+            script = f"""
+set -euo pipefail
+env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND {gs} set org.gnome.shell enabled-extensions "['keep-me@example.com']"
+env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND {gs} set org.gnome.shell disabled-extensions "['stay-disabled@example.com']"
+bash {json.dumps(str(linux_dir / "install.sh"))} {json.dumps(str(intro_mp4))} {json.dumps(str(loop_mp4))} --no-launch
+echo "AFTER_INSTALL_EN=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND {gs} get org.gnome.shell enabled-extensions)"
+echo "AFTER_INSTALL_DIS=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND {gs} get org.gnome.shell disabled-extensions)"
+test -f "$XDG_DATA_HOME/icons/hicolor/128x128/apps/antigravity-boot-animation.png"
+test -f "$XDG_STATE_HOME/antigravity-boot-animation/gnome-ext-state.json"
+AGBA_PYTHON={json.dumps(str(custom_py))} bash "$XDG_DATA_HOME/antigravity-boot-animation/uninstall.sh" --from-app --skip-pid 999999
+echo "AFTER_UNINSTALL_EN=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND {gs} get org.gnome.shell enabled-extensions)"
+echo "AFTER_UNINSTALL_DIS=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND {gs} get org.gnome.shell disabled-extensions)"
+"""
+            # Check desktop Exec quoting BEFORE uninstall removes files: insert python check or split into two commands inside one dbus-run-session
+            desktop_check_script = script.replace(
+                "AGBA_PYTHON=",
+                f"{json.dumps(sys.executable)} -c '\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "import gi; gi.require_version(\"Gio\", \"2.0\"); from gi.repository import GLib\n"
+                "data = Path(sys.argv[1]); cfg = Path(sys.argv[2])\n"
+                "expected = str(data / \"antigravity-boot-animation\" / \"antigravity-boot-animation\")\n"
+                "for p, want_args in [(data / \"applications\" / \"antigravity-boot-animation.desktop\", [expected, \"--settings\"]), (cfg / \"autostart\" / \"antigravity-boot-animation.desktop\", [expected])]:\n"
+                "    kf = GLib.KeyFile(); kf.load_from_file(str(p), GLib.KeyFileFlags.NONE)\n"
+                "    ok, argv = GLib.shell_parse_argv(kf.get_string(\"Desktop Entry\", \"Exec\"))\n"
+                "    assert ok and argv == want_args, (p, argv, want_args)\n"
+                "' \"$XDG_DATA_HOME\" \"$XDG_CONFIG_HOME\"\nAGBA_PYTHON=",
+            )
+            res = subprocess.run(
+                ["dbus-run-session", "--", "bash", "-c", desktop_check_script],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            self.assertIn("AFTER_INSTALL_EN=['keep-me@example.com', 'antigravity-boot-animation@wynneceles.github.io']", res.stdout)
+            self.assertIn("AFTER_UNINSTALL_EN=['keep-me@example.com']", res.stdout)
+            self.assertIn("AFTER_UNINSTALL_DIS=['stay-disabled@example.com']", res.stdout)
+            # Confirm no files left behind
+            self.assertFalse((xdg_cfg / "autostart" / "antigravity-boot-animation.desktop").exists())
+            self.assertFalse((xdg_data / "applications" / "antigravity-boot-animation.desktop").exists())
+            self.assertFalse((home_dir / ".local" / "bin" / "antigravity-boot-animation").exists())
+            self.assertFalse((xdg_data / "gnome-shell" / "extensions" / "antigravity-boot-animation@wynneceles.github.io").exists())
+            self.assertFalse((xdg_data / "antigravity-boot-animation").exists())
+            self.assertFalse((xdg_cfg / "antigravity-boot-animation").exists())
+            self.assertFalse((xdg_cache / "antigravity-boot-animation").exists())
+            self.assertFalse((xdg_state / "antigravity-boot-animation").exists())
+
+
+class TrackerAndPowerTests(unittest.TestCase):
+    def test_x11_error_handler_and_restack_no_crash(self) -> None:
+        if not os.environ.get("DISPLAY"):
+            self.skipTest("DISPLAY not set")
+        tracker = X11Tracker()
+        try:
+            import ctypes
+            from window_tracker import _XWindowAttributes
+            attrs = _XWindowAttributes()
+            # Trigger BadWindow asynchronously and flush synchronously; error handler must catch it
+            tracker.x11.XGetWindowAttributes(tracker.dpy, 0x0DEADBEF, ctypes.byref(attrs))
+            tracker._send_restack_window(0x0DEADBEF, tracker.root)
+            tracker.x11.XSync(tracker.dpy, 0)
+        finally:
+            tracker.close()
+
+    def test_hyprland_socket_ipc_workspace_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_dir = Path(tmp) / "hypr" / "test_sig"
+            sock_dir.mkdir(parents=True)
+            sock_path = sock_dir / ".socket.sock"
+
+            state = {
+                "active_ws": 1,
+                "win_x": 120,
+                "win_y": 90,
+                "batches": [],
+            }
+            stop_ev = threading.Event()
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(8)
+            srv.settimeout(0.1)
+
+            def serve() -> None:
+                while not stop_ev.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        req = conn.recv(4096).decode("utf-8", "replace")
+                        if req == "j/version":
+                            resp = '{"tag":"v0.45.0"}'
+                        elif req == "j/monitors":
+                            resp = json.dumps([{"id": 0, "activeWorkspace": {"id": state["active_ws"], "name": str(state["active_ws"])}}])
+                        elif req == "j/clients":
+                            resp = json.dumps([
+                                {
+                                    "address": "0xabc",
+                                    "mapped": True,
+                                    "hidden": False,
+                                    "workspace": {"id": 1, "name": "1"},
+                                    "floating": False,
+                                    "fullscreen": 0,
+                                    "at": [state["win_x"], state["win_y"]],
+                                    "size": [1280, 800],
+                                    "class": "antigravity",
+                                    "title": "Antigravity",
+                                    "pid": 7777,
+                                    "focusHistoryID": 0,
+                                }
+                            ])
+                        elif req.startswith("[[BATCH]]"):
+                            state["batches"].append(req)
+                            resp = "okok"
+                        else:
+                            resp = "{}"
+                        conn.sendall(resp.encode("utf-8"))
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            old_rt = os.environ.get("XDG_RUNTIME_DIR")
+            old_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+            os.environ["XDG_RUNTIME_DIR"] = tmp
+            os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = "test_sig"
+            try:
+                tracker = HyprlandTracker()
+                tw1 = tracker.find_target()
+                self.assertIsNotNone(tw1)
+                assert tw1 is not None
+                self.assertEqual((tw1.x, tw1.y, tw1.width, tw1.height), (120, 90, 1280, 800))
+
+                # Sync twice at identical geometry -> only 1 batch IPC call
+                tracker.sync_overlay(None, tw1, True)
+                tracker.sync_overlay(None, tw1, True)
+                self.assertEqual(len(state["batches"]), 1)
+
+                # Move window -> sends 1 more batch IPC call
+                state["win_x"] = 240
+                tw2 = tracker.find_target()
+                self.assertIsNotNone(tw2)
+                assert tw2 is not None
+                tracker.sync_overlay(None, tw2, True)
+                self.assertEqual(len(state["batches"]), 2)
+                self.assertIn("movewindowpixel exact 240 90", state["batches"][-1])
+
+                # Switch monitor to workspace 2 -> find_target returns None (overlay hides)
+                state["active_ws"] = 2
+                self.assertIsNone(tracker.find_target())
+            finally:
+                stop_ev.set()
+                t.join(timeout=1.0)
+                srv.close()
+                if old_rt is None:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = old_rt
+                if old_sig is None:
+                    os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+                else:
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = old_sig
+
+    def test_fallback_tracker_non_fullscreen(self) -> None:
+        fb = FallbackTracker("no backend")
+        self.assertFalse(fb.can_track_windows)
+        self.assertFalse(fb.supports_loop_background)
+        tw = fb.find_target(target_pid=4242)
+        self.assertIsNotNone(tw)
+        assert tw is not None
+        self.assertFalse(tw.maximized)
+        self.assertLessEqual(tw.width, 960)
+        self.assertLessEqual(tw.height, 540)
+
+    def test_show_power_saving_and_fallback_behavior(self) -> None:
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            self.skipTest("no display server")
+        ffmpeg_exe = find_ffmpeg()
+        if not ffmpeg_exe:
+            self.skipTest("ffmpeg unavailable")
+
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import GLib, Gtk
+
+        class DummyTracker(BaseTracker):
+            name = "Dummy"
+            compositor_manages_geometry = True
+
+            def __init__(self, target: TargetWindow) -> None:
+                self.current: TargetWindow | None = target
+
+            def find_target(self, target_pid=None, title_hint=None):
+                return self.current
+
+        with tempfile.TemporaryDirectory() as tmp:
+            intro_webm = Path(tmp) / "intro.webm"
+            loop_webm = Path(tmp) / "loop.webm"
+            subprocess.run(
+                [
+                    ffmpeg_exe, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.4",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+                    "-t", "0.4", "-c:v", "libvpx-vp9", "-c:a", "libopus", str(intro_webm),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    ffmpeg_exe, "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.4",
+                    "-c:v", "libvpx-vp9", "-an", str(loop_webm),
+                ],
+                check=True,
+            )
+            media = ResolvedMedia(intro_path=intro_webm, loop_path=loop_webm, transcoded=True)
+            cfg = Config()
+
+            app = Gtk.Application(application_id="io.github.wynneceles.TestPowerShow", flags=0)
+            results: dict = {}
+
+            def on_act(a: Gtk.Application) -> None:
+                t1 = TargetWindow(window_id="1", pid=8888, x=100, y=100, width=400, height=300)
+                tracker = DummyTracker(t1)
+                show = Show(
+                    app=a,
+                    tracker=tracker,
+                    media=media,
+                    target=t1,
+                    config=cfg,
+                    with_intro=False,
+                    on_done=lambda _s: None,
+                )
+                results["playing_initial"] = show._loop_is_playing
+
+                # Simulate fully covered -> loop_bin pauses and poll slows to 250ms
+                tracker.current = TargetWindow(
+                    window_id="1", pid=8888, x=100, y=100, width=400, height=300, fully_covered=True
+                )
+                show._follow_tick()
+                results["playing_covered"] = show._loop_is_playing
+                results["interval_covered"] = show._follow_interval_ms
+
+                # Simulate restored -> loop_bin resumes and poll restores to 200ms
+                tracker.current = TargetWindow(
+                    window_id="1", pid=8888, x=100, y=100, width=400, height=300, fully_covered=False
+                )
+                show._follow_tick()
+                results["playing_uncovered"] = show._loop_is_playing
+                results["interval_uncovered"] = show._follow_interval_ms
+
+                # Simulate minimized (None) -> hidden & paused
+                tracker.current = None
+                show._follow_tick()
+                results["visible_minimized"] = show._last_visible
+                results["playing_minimized"] = show._loop_is_playing
+                show.teardown()
+
+                # FallbackTracker Show: click-through during intro, no skip button, reveal fades out
+                fb = FallbackTracker("fallback")
+                fb_t = TargetWindow(window_id="fallback", pid=8888, x=50, y=50, width=640, height=360, maximized=False)
+                show_fb = Show(
+                    app=a,
+                    tracker=fb,
+                    media=media,
+                    target=fb_t,
+                    config=cfg,
+                    with_intro=True,
+                    on_done=lambda _s: None,
+                )
+                results["fb_click_through"] = show_fb._click_through
+                results["fb_skip_visible"] = show_fb.skip_button.get_visible()
+                show_fb.reveal(quick=False)
+                results["fb_phase_after_reveal"] = show_fb.phase
+                show_fb.teardown()
+                a.quit()
+
+            app.connect("activate", on_act)
+            app.run(None)
+            self.assertTrue(results["playing_initial"])
+            self.assertFalse(results["playing_covered"])
+            self.assertEqual(results["interval_covered"], 250)
+            self.assertTrue(results["playing_uncovered"])
+            self.assertEqual(results["interval_uncovered"], 200)
+            self.assertFalse(results["visible_minimized"])
+            self.assertFalse(results["playing_minimized"])
+            self.assertTrue(results["fb_click_through"])
+            self.assertFalse(results["fb_skip_visible"])
+            self.assertEqual(results["fb_phase_after_reveal"], Phase.ENDING)
 
 
 if __name__ == "__main__":
