@@ -544,8 +544,8 @@ namespace AntigravityBootAnimation
 
         // ── 静态背景：开屏放完后盖一张开屏最后一帧（assets\intro-last.png），循环播放器全部关掉，不再解码 ──
         Image still;                 // 盖在视频上面的静态图
+        Image stillGone;             // 正在淡出撤掉的静态图（这时又打开静态背景就把它接回来）
         bool isStatic, stillLeaving; // stillLeaving：关掉静态背景后，新播放器稳稳动起来之前静态图先盖着
-        long stillLeaveT0;
         int staticToken;
         bool stillMissingLogged;
 
@@ -834,11 +834,15 @@ namespace AntigravityBootAnimation
         /// 按设置切换：开着静态背景且开屏已放完 → 盖上最后一帧；关掉 → 恢复循环。重复调用没关系（拖滑块时什么都不做）
         void UpdateStatic(double fade)
         {
-            if (phase != Phase.Revealed || !introGone) return;
+            if (phase != Phase.Revealed) return;
             if (config.StaticBackground && !isStatic)
             {
+                // 开屏尾巴还在放：等它放完自然定格。被「暂停」停在半路的话等不到放完，直接定格到最后一帧
+                if (!introGone && !paused) return;
                 var img = LoadStill();
-                if (img != null) EnterStatic(img, fade, fade);
+                if (img == null) return;
+                if (!introGone) { introGone = true; HideSubtitles(); CloseTop(); }
+                EnterStatic(img, fade, fade);
             }
             else if (!config.StaticBackground && isStatic) LeaveStatic();
         }
@@ -852,16 +856,17 @@ namespace AntigravityBootAnimation
             pendingAt = 0;               // 排着的重建作废
             waitFrame = false;           // 不等视频出帧了
             stillLeaving = false;
+            if (still == null && stillGone != null) { still = stillGone; stillGone = null; } // 刚关掉又打开：接回正在淡出的那张
             if (still == null)
             {
-                still = new Image { Source = img, Stretch = Stretch.UniformToFill }; // 跟视频一样铺满裁切
+                still = new Image { Source = img, Stretch = Stretch.UniformToFill, Opacity = fade > 0 ? 0 : 1 }; // 跟视频一样铺满裁切
                 RenderOptions.SetBitmapScalingMode(still, BitmapScalingMode.HighQuality);
                 Panel.SetZIndex(still, 5);
                 grid.Children.Add(still);
             }
-            still.BeginAnimation(UIElement.OpacityProperty, null);
-            still.Opacity = 1;
-            if (fade > 0) still.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromSeconds(fade)));
+            // 从它现在的透明度接着淡入（还盖着的就不会先变透明再淡回来）
+            if (fade > 0) still.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, TimeSpan.FromSeconds(fade)));
+            else { still.BeginAnimation(UIElement.OpacityProperty, null); still.Opacity = 1; }
             Action stop = delegate
             {
                 if (!isStatic || token != staticToken || phase == Phase.Done) return;
@@ -887,18 +892,19 @@ namespace AntigravityBootAnimation
             if (loopA == null) CreateLoops();   // 播放器已经关掉了就重建
             else if (activeLoop != null) activeLoop.Play(); // 还在淡入、没来得及关：接着放（进静态前若暂停过，这里恢复）
             lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1; // 卡住检测从现在重新算
-            if (still != null) { stillLeaving = true; stillLeaveT0 = clock.ElapsedMilliseconds; }
+            if (still != null) stillLeaving = true;
         }
 
-        /// 新播放器稳稳走过 1 秒才撤静态图，0.25 秒淡出（跟 CheckRetire 同样的经验：刚开始那零点几秒画面还可能黑一两帧）
+        /// 新播放器稳稳走过 1 秒才撤静态图，0.25 秒淡出（跟 CheckRetire 同样的经验：刚开始那零点几秒画面还可能黑一两帧）。
+        /// 一直不动就一直盖着静态图，不按时间硬撤（不然露出黑底）；播放器卡住由 Watchdog 照常重建，新的动起来再撤
         void CheckStillLeave(long now)
         {
             if (!stillLeaving || still == null) return;
-            if ((activeLoop == null || activeLoop.Position.TotalSeconds < 1.0) && now - stillLeaveT0 < 20000) return;
+            if (activeLoop == null || activeLoop.Position.TotalSeconds < 1.0) return;
             stillLeaving = false;
-            var s = still; still = null;
+            var s = still; still = null; stillGone = s;
             var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.25));
-            fade.Completed += delegate { grid.Children.Remove(s); };
+            fade.Completed += delegate { if (stillGone == s) { stillGone = null; grid.Children.Remove(s); } };
             s.BeginAnimation(UIElement.OpacityProperty, fade);
         }
 
@@ -917,7 +923,7 @@ namespace AntigravityBootAnimation
             Log.W("循环背景播放器报错（" + (onStage ? "正在放的" : "待命的") + "）：" + ErrStr(e));
             // 正在放的坏了才整个重建；待命的坏了只换待命的，正在放的不受影响（#7：以前待命的一报错就重建，画面会停一下或消失几秒）
             if (onStage) LaterRebuild("播放器报错", 500);
-            else disp.BeginInvoke(new Action(delegate { if (phase != Phase.Done && (m == loopA || m == loopB) && m != activeLoop && m != handTo) ReplaceStandby(m); }));
+            else disp.BeginInvoke(new Action(delegate { if (phase != Phase.Done && !isStatic && (m == loopA || m == loopB) && m != activeLoop && m != handTo) ReplaceStandby(m); }));
         }
 
         static string ErrStr(ExceptionRoutedEventArgs e)
@@ -997,7 +1003,7 @@ namespace AntigravityBootAnimation
         // 每帧检查重叠交接（只在有 loop-x2.mp4 时）
         void CheckHandoff()
         {
-            if (paused || !overlapLoop || phase == Phase.Done || !introGone || swapFrom != null || activeLoop == null) return;
+            if (paused || isStatic || !overlapLoop || phase == Phase.Done || !introGone || swapFrom != null || activeLoop == null) return; // 静态背景淡入期间不再开新的交接
             if (handFrom != null && handFrom != activeLoop) { handFrom = null; handTo = null; } // 被重建 / 老办法接走了
             var cur = activeLoop;
             if (!cur.NaturalDuration.HasTimeSpan) return;
