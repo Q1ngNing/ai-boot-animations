@@ -822,7 +822,7 @@ namespace DeepSeekBootAnimation
         /// 现在是不是要掐时间：开屏、渐变、接缝、交接快到点、重建中——这些时候定时器跑快档
         bool Busy()
         {
-            if (!introGone || alphaDur >= 0 || volDur >= 0 || swapFrom != null || handTo != null || retiring != null || pendingAt > 0 || waitFrame) return true;
+            if (!introGone || alphaDur >= 0 || volDur >= 0 || swapFrom != null || handTo != null || retiring != null || (pendingAt > 0 && !paused && !hidden) || waitFrame) return true;
             if (overlapLoop && activeLoop != null && !paused && activeLoop.NaturalDuration.HasTimeSpan)
             {
                 double half = activeLoop.NaturalDuration.TimeSpan.TotalSeconds / 2, pos = activeLoop.Position.TotalSeconds;
@@ -1247,6 +1247,7 @@ namespace DeepSeekBootAnimation
             CheckRetire(now);
             DevHooks(now);
             CheckIdle(now);
+            if (StartPaused && phase == Phase.Revealed && introGone && !waitFrame) { StartPaused = false; Log.W("切换显卡前是手动暂停：恢复成手动暂停"); SetPaused(true); }
             ApplyPause(false); // 两种原因都登记完再统一决定停不停；被时机保护推迟的自动暂停也在这里尽快补上
             if (pendingAt > 0 && now >= pendingAt && !hidden && !paused && phase == Phase.Revealed && introGone) // 暂停时先不重建，继续播放后再补
             {
@@ -1295,12 +1296,14 @@ namespace DeepSeekBootAnimation
             bool vis = Native.IsWindowVisible(Target.Hwnd) && !Native.IsIconic(Target.Hwnd) && !Native.Cloaked(Target.Hwnd);
             if (!vis)
             {
-                if (!hidden) { hidden = true; ShowAll(false); }
+                if (!hidden) { hidden = true; ShowAll(false); SetAutoReason(AutoHidden, true, "目标窗口看不见了（最小化 / 藏到托盘 / 在别的桌面），循环背景跟着停"); } // 停不停由 Tick 里的 ApplyPause 统一决定
                 return;
             }
             if (hidden)
             {
                 hidden = false; ShowAll(true); force = true;
+                SetAutoReason(AutoHidden, false, "目标窗口又看得见了");
+                nextCheckCoverTime = 0; // 这一轮就重量遮挡：露出来但其实被盖着时，不先放一下再停
                 // 循环背景阶段：先透明再 0.35 秒淡回去，盖住 Claude 还原动画和视频层刚恢复时的那一下
                 if (phase == Phase.Revealed && alphaDur < 0) { SetAlpha(0); RampAlpha(config.ResidualAlpha, 0.35, null); }
             }
@@ -1644,9 +1647,10 @@ namespace DeepSeekBootAnimation
         // 用户在自动暂停期间手动点「继续」：当时成立的原因记进 autoMuted 先不管，等这个原因消失一次、再出现时才重新生效
         // （比如先露出来再被盖住），不会再「点了继续一秒后又被停掉」。
         // 托盘菜单只显示用户手动的暂停（Paused），自动暂停不显示
-        const int AutoIdle = 1, AutoCovered = 2;
+        const int AutoIdle = 1, AutoCovered = 2, AutoHidden = 4;   // AutoHidden：目标窗口最小化、藏到托盘、切到别的桌面，浮层跟着藏起来的时候
         bool paused;        // 播放器现在实际停着没有
         bool userPaused;
+        public bool StartPaused;   // 切换显卡重启前用户是手动暂停：出了第一帧后恢复成手动暂停
         int autoWhy, autoMuted;
         public bool Paused { get { return userPaused; } }
 
@@ -1681,6 +1685,7 @@ namespace DeepSeekBootAnimation
             var parts = new List<string>();
             if ((why & AutoIdle) != 0) parts.Add("没人操作");
             if ((why & AutoCovered) != 0) parts.Add("被遮挡");
+            if ((why & AutoHidden) != 0) parts.Add("窗口看不见");
             return string.Join("、", parts.ToArray());
         }
 
@@ -1900,7 +1905,7 @@ namespace DeepSeekBootAnimation
             // 开机时 DeepSeek Harness 已经开着：不补播
             var t0 = Finder.Find();
             if (t0.Valid && !testMode) seenPids.Add(t0.Pid);
-            if (t0.Valid && !testMode && Has("--resume-loop")) Start(t0, false); // 切换显卡重启前正在放：接着放循环背景
+            if (t0.Valid && !testMode && Has("--resume-loop")) { Start(t0, false); if (show != null && Has("--paused")) show.StartPaused = true; } // 切换显卡重启前正在放：接着放循环背景
 
             watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
             watch.Tick += delegate { Watch(); };
@@ -2015,7 +2020,7 @@ namespace DeepSeekBootAnimation
             if (r != MessageBoxResult.OK) { if (settings != null) settings.Refresh(); return; }
             if (!GpuPref.Set(pref)) { MessageBox.Show("没改成，详情见日志。", "切换渲染显卡"); return; }
             bool resume = show != null && show.Playing;
-            string a = "--restart-after " + Process.GetCurrentProcess().Id + (resume ? " --resume-loop" : "") + (settings != null && settings.IsVisible ? " --settings" : "");
+            string a = "--restart-after " + Process.GetCurrentProcess().Id + (resume ? " --resume-loop" + (show.Paused ? " --paused" : "") : "") + (settings != null && settings.IsVisible ? " --settings" : "");
             try
             {
                 Process.Start(new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, a) { UseShellExecute = false });
