@@ -308,7 +308,6 @@ final class Show {
     let player = AVPlayer()
     let timeline: Timeline
     let item: AVPlayerItem
-    let videoOut = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
     var subObserver: Any?
     var currentSub = -1
     var tick: Timer?
@@ -334,7 +333,7 @@ final class Show {
         self.pid = pid; self.config = config; self.withIntro = withIntro; self.onDone = onDone
         self.timeline = timeline
         item = AVPlayerItem(asset: timeline.asset)
-        if withIntro { item.add(videoOut) }   // 点「跳过」时用来截当前这一帧做淡出
+        player.automaticallyWaitsToMinimizeStalling = false
 
         overlay = makeBorderlessWindow(target.cocoaFrame)
         playerView = PlayerView(frame: NSRect(origin: .zero, size: target.cocoaFrame.size))
@@ -581,10 +580,11 @@ final class Show {
     }
 
     func currentFrameImage() -> CGImage? {
-        let t = item.currentTime()
-        guard let pb = videoOut.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) else { return nil }
-        let ci = CIImage(cvPixelBuffer: pb)
-        return CIContext(options: nil).createCGImage(ci, from: ci.extent)
+        let gen = AVAssetImageGenerator(asset: timeline.asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.05, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.05, preferredTimescale: 600)
+        return try? gen.copyCGImage(at: item.currentTime(), actualTime: nil)
     }
 
     // 字幕：按播放时间算透明度，入场、出场按 subtitleFadeSeconds 渐显渐隐（默认 0.5 秒）
@@ -612,7 +612,6 @@ final class Show {
     func reveal(quick: Bool = false) {
         guard phase == .intro else { return }
         phase = .revealed
-        item.remove(videoOut)   // 循环背景用不到「跳过」时的截图
         overlay.ignoresMouseEvents = true   // 透出后点击直接落到 DeepSeek Harness 上
         playerView.layer?.backgroundColor = NSColor.clear.cgColor   // 万一视频层某帧没画出来，露出的是 DeepSeek Harness 而不是黑块
         overlay.removeChildWindow(skipWin); skipWin.orderOut(nil)   // 进入循环背景后不再显示「跳过」
@@ -1035,7 +1034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let t0 = Date()
         let args = CommandLine.arguments
         let testRepeats = args.firstIndex(of: "--repeats").flatMap { i in i + 1 < args.count ? Int(args[i + 1]) : nil }
-        let repeats = min(120, max(1, testRepeats ?? 120))
+        let repeats = min(1000, max(1, testRepeats ?? 1000))
         let timeline = buildTimeline(intro: withIntro ? introURL : nil, loop: loopURL, repeats: repeats)
         let s = Show(pid: pid, target: target, config: config, withIntro: withIntro, timeline: timeline) { [weak self] finished in
             if self?.show === finished { self?.show = nil }
