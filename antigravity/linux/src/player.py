@@ -174,10 +174,15 @@ class Show:
         self.in_loop_audio = not with_intro
         self.intro_gone = not with_intro
         self.current_sub = -1
-        self._click_through = not with_intro
+        self._can_track_windows = bool(getattr(tracker, "can_track_windows", True))
+        self._supports_loop_background = bool(getattr(tracker, "supports_loop_background", True))
+        self._click_through = (not with_intro) or (not self._can_track_windows)
         self._sleeping = False
         self._last_rect: tuple[int, int, int, int, bool] | None = None
         self._last_visible = True
+        self._fully_covered = bool(target.fully_covered)
+        self._loop_is_playing = False
+        self._follow_interval_ms = 0
         self._attached = False
         self._surface_signals_connected = False
 
@@ -206,6 +211,19 @@ class Show:
         self.window.set_focusable(False)
         self.window.add_css_class("agba-overlay")
         self.window.set_default_size(max(300, target.width), max(200, target.height))
+        if not self._supports_loop_background and not with_intro:
+            self.loop_sink = None
+            self.loop_paintable = None
+            self.loop_picture = None
+            self.loop_bin = None
+            self.intro_sink = None
+            self.intro_bin = None
+            self.intro_picture = None
+            self.sub_view = None
+            self.skip_button = None
+            log("当前窗口追踪后端不支持常驻循环背景，已跳过开启")
+            GLib.idle_add(self.teardown)
+            return
 
         self.root_overlay = Gtk.Overlay()
         self.root_overlay.set_can_focus(False)
@@ -277,7 +295,7 @@ class Show:
         self.skip_button.set_focus_on_click(False)
         self.skip_button.set_cursor_from_name("pointer")
         self.skip_button.connect("clicked", lambda _b: self.skip_intro())
-        self.skip_button.set_visible(with_intro)
+        self.skip_button.set_visible(with_intro and self._can_track_windows)
         self.root_overlay.add_overlay(self.skip_button)
 
         self.window.connect("map", self._on_window_mapped)
@@ -289,15 +307,17 @@ class Show:
 
         if with_intro:
             self.loop_bin.set_state(Gst.State.PAUSED)
+            self._loop_is_playing = False
             self.intro_bin.set_state(Gst.State.PLAYING)
             log(f"开始播放开屏动画，Antigravity 窗口 {target.window_id} ({target.width}x{target.height})")
         else:
-            self.loop_bin.set_state(Gst.State.PLAYING)
+            self._sync_loop_playback_state()
             log(f"直接开启循环背景，Antigravity 窗口 {target.window_id} ({target.width}x{target.height})")
             self._ramp_video_alpha(config.residual_alpha, config.fade_duration_seconds)
 
         self._pos_timer_id = GLib.timeout_add(33, self._poll_playback)
-        self._follow_timer_id = GLib.timeout_add(66, self._follow_tick)
+        self._follow_interval_ms = self._desired_follow_interval_ms()
+        self._follow_timer_id = GLib.timeout_add(self._follow_interval_ms, self._follow_tick)
 
     def _build_intro_bin(self) -> Gst.Element:
         pb = Gst.ElementFactory.make("playbin", "intro-playbin")
@@ -336,7 +356,11 @@ class Show:
         if not self._attached:
             self._attached = True
             self.tracker.attach_overlay(self.window, self.target, title_hint=self.title_hint)
-            if not getattr(self.tracker, "compositor_manages_geometry", False) and self.target.maximized:
+            if (
+                not getattr(self.tracker, "compositor_manages_geometry", False)
+                and self._can_track_windows
+                and self.target.maximized
+            ):
                 self.window.maximize()
         surface = self.window.get_surface()
         if surface is not None and not self._surface_signals_connected:
@@ -384,16 +408,65 @@ class Show:
                 self.video_frame.add_css_class("maximized")
             else:
                 self.video_frame.remove_css_class("maximized")
-        self.tracker.sync_overlay(self.window, t, self._last_visible, title_hint=self.title_hint)
+        if self._attached:
+            self.tracker.sync_overlay(self.window, t, self._last_visible, title_hint=self.title_hint)
         if self._click_through:
             self._reapply_input_region()
+
+    def _sync_loop_playback_state(self) -> None:
+        if self.loop_bin is None:
+            return
+        if self.phase == Phase.REVEALED:
+            want_play = bool(
+                self.intro_gone
+                and not self.paused
+                and not self._sleeping
+                and self._last_visible
+                and not self._fully_covered
+            )
+        elif self.phase == Phase.ENDING:
+            want_play = bool(
+                self._loop_is_playing
+                and self.intro_gone
+                and not self.paused
+                and not self._sleeping
+                and self._last_visible
+                and not self._fully_covered
+                and self.config.loop_background
+                and self._supports_loop_background
+            )
+        else:
+            want_play = False
+        if want_play != self._loop_is_playing:
+            self._loop_is_playing = want_play
+            self.loop_bin.set_state(Gst.State.PLAYING if want_play else Gst.State.PAUSED)
+
+    def _desired_follow_interval_ms(self) -> int:
+        if self._sleeping or not self._last_visible or self._fully_covered:
+            return 250
+        if getattr(self.tracker, "compositor_manages_geometry", False):
+            return 200
+        return 66
+
+    def _update_follow_interval(self) -> bool:
+        if self.phase == Phase.DONE:
+            return False
+        desired = self._desired_follow_interval_ms()
+        if desired == self._follow_interval_ms:
+            return False
+        self._follow_interval_ms = desired
+        if self._follow_timer_id:
+            GLib.source_remove(self._follow_timer_id)
+        self._follow_timer_id = GLib.timeout_add(desired, self._follow_tick)
+        return True
 
     def _follow_tick(self) -> bool:
         if self.phase == Phase.DONE:
             self._follow_timer_id = 0
             return GLib.SOURCE_REMOVE
         if self._sleeping:
-            return GLib.SOURCE_CONTINUE
+            self._sync_loop_playback_state()
+            return GLib.SOURCE_REMOVE if self._update_follow_interval() else GLib.SOURCE_CONTINUE
 
         found = self.tracker.find_target(
             target_pid=self.target.pid if self.target.pid > 0 and not self.title_hint else None,
@@ -403,16 +476,30 @@ class Show:
             if self._last_visible:
                 self._last_visible = False
                 self.window.set_visible(False)
-                self.tracker.sync_overlay(self.window, self.target, False, title_hint=self.title_hint)
-            return GLib.SOURCE_CONTINUE
+                if self._attached:
+                    self.tracker.sync_overlay(self.window, self.target, False, title_hint=self.title_hint)
+            self._sync_loop_playback_state()
+            return GLib.SOURCE_REMOVE if self._update_follow_interval() else GLib.SOURCE_CONTINUE
 
         self.target = found
-        if not self._last_visible:
-            self._last_visible = True
-            self.window.set_visible(True)
-            self._reapply_input_region()
-        self._apply_target_rect(found)
-        return GLib.SOURCE_CONTINUE
+        self._fully_covered = bool(found.fully_covered)
+        hide_for_occlusion = (
+            self._fully_covered
+            and not getattr(self.tracker, "compositor_manages_geometry", False)
+            and self.phase == Phase.REVEALED
+        )
+        want_window_visible = not hide_for_occlusion
+        if self._last_visible != want_window_visible:
+            self._last_visible = want_window_visible
+            self.window.set_visible(want_window_visible)
+            if want_window_visible:
+                self._reapply_input_region()
+            elif self._attached:
+                self.tracker.sync_overlay(self.window, self.target, False, title_hint=self.title_hint)
+        if want_window_visible:
+            self._apply_target_rect(found)
+        self._sync_loop_playback_state()
+        return GLib.SOURCE_REMOVE if self._update_follow_interval() else GLib.SOURCE_CONTINUE
 
     def _on_intro_bus_message(self, _bus: Gst.Bus, msg: Gst.Message) -> None:
         mtype = msg.type
@@ -525,9 +612,8 @@ class Show:
         if self.phase == Phase.INTRO:
             self.reveal(quick=False)
 
-        # Ensure loop playback is rolling underneath before crossfading intro out
-        if not self.paused:
-            self.loop_bin.set_state(Gst.State.PLAYING)
+        # Ensure loop playback is rolling underneath (when visible & uncovered) before crossfading intro out
+        self._sync_loop_playback_state()
         self._ramp_volume(0.0, 0.3)
         self._fade_out_intro_picture(0.25)
         if self._pos_timer_id:
@@ -579,8 +665,11 @@ class Show:
         self._set_click_through(True)
         self.video_frame.remove_css_class("agba-intro-bg")
         self.skip_button.set_visible(False)
-        if not self.config.loop_background:
-            log("进入循环帧，循环背景已关，淡出")
+        if not self._supports_loop_background or not self.config.loop_background:
+            if not self._supports_loop_background:
+                log("进入循环帧，当前环境不支持常驻循环背景，淡出")
+            else:
+                log("进入循环帧，循环背景已关，淡出")
             self.finish(fast=False)
             return
         log("进入循环帧，透出界面")
@@ -591,17 +680,17 @@ class Show:
         if self.phase != Phase.INTRO:
             return
         log("点了跳过开屏")
-        if not self.config.loop_background:
+        if not self._supports_loop_background or not self.config.loop_background:
             self.finish(fast=True)
             return
         self._hide_subtitles()
         self.intro_gone = True
         self.in_loop_audio = True
         # Keep intro_bin playing during the 0.9s skip crossfade so intro audio ramps down smoothly
-        self.loop_bin.set_state(Gst.State.PLAYING)
         self._fade_out_intro_picture(0.9)
         self._ramp_volume(0.0, 0.9)
         self.reveal(quick=True)
+        self._sync_loop_playback_state()
         if self._pos_timer_id:
             GLib.source_remove(self._pos_timer_id)
             self._pos_timer_id = 0
@@ -614,13 +703,13 @@ class Show:
             if not self.intro_gone and self.intro_bin is not None:
                 self.intro_bin.set_state(Gst.State.PAUSED)
             else:
-                self.loop_bin.set_state(Gst.State.PAUSED)
+                self._sync_loop_playback_state()
             log("暂停循环背景")
         else:
             if not self.intro_gone and self.intro_bin is not None:
                 self.intro_bin.set_state(Gst.State.PLAYING)
             else:
-                self.loop_bin.set_state(Gst.State.PLAYING)
+                self._sync_loop_playback_state()
             log("继续播放循环背景")
 
     def apply(self, config: Config) -> None:
@@ -639,8 +728,11 @@ class Show:
 
     def set_sleeping(self, sleeping: bool) -> None:
         self._sleeping = sleeping
+        self._sync_loop_playback_state()
         if not sleeping and self.phase != Phase.DONE:
             self._follow_tick()
+        else:
+            self._update_follow_interval()
 
     def _ramp_video_alpha(self, target: float, seconds: float, then: Callable[[], None] | None = None) -> None:
         if self._alpha_timer_id:
@@ -723,6 +815,7 @@ class Show:
             bus.remove_signal_watch()
             self.loop_bin.set_state(Gst.State.NULL)
             self.loop_bin = None
+        self._loop_is_playing = False
 
         try:
             self.tracker.detach_overlay(self.window)

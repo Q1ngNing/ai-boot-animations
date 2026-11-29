@@ -308,6 +308,7 @@ class TrayIcon:
         in_intro = st["in_intro"]
         can_pause = st["can_pause"]
         paused = st["paused"]
+        supports_loop = st.get("supports_loop_background", True)
         loop_now_label = "开启循环背景" if not playing else ("关掉开屏动画" if in_intro else "关掉循环背景")
         pause_label = "继续播放循环背景" if (playing and paused) else "暂停循环背景"
 
@@ -321,7 +322,7 @@ class TrayIcon:
             make_sep(7),
             make_leaf(8, "现在，在 Antigravity 窗口上", enabled=False),
             make_leaf(9, "播放一次开屏动画", cb=self.callbacks["preview_intro"]),
-            make_leaf(10, loop_now_label, cb=self.callbacks["toggle_loop_now"]),
+            make_leaf(10, loop_now_label, cb=self.callbacks["toggle_loop_now"], enabled=bool(playing or supports_loop)),
             make_leaf(11, pause_label, cb=self.callbacks["toggle_pause"], enabled=bool(playing and can_pause)),
             make_sep(12),
             make_leaf(13, "设置窗口…", cb=self.callbacks["open_settings"]),

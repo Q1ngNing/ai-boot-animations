@@ -143,13 +143,13 @@ class SettingsWindow:
         box.append(btn_intro)
 
         row_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        btn_loop = Gtk.Button(label="开启循环背景")
-        btn_loop.set_hexpand(True)
-        btn_loop.connect("clicked", lambda _b: self.ctrl.preview_loop())
+        self.btn_loop = Gtk.Button(label="开启循环背景")
+        self.btn_loop.set_hexpand(True)
+        self.btn_loop.connect("clicked", lambda _b: self.ctrl.preview_loop())
         self.btn_pause = Gtk.Button(label="暂停循环背景")
         self.btn_pause.set_hexpand(True)
         self.btn_pause.connect("clicked", lambda _b: self.ctrl.toggle_pause())
-        row_actions.append(btn_loop)
+        row_actions.append(self.btn_loop)
         row_actions.append(self.btn_pause)
         box.append(row_actions)
 
@@ -196,11 +196,15 @@ class SettingsWindow:
             self.vol_val.set_text(f"{v_pct}%")
 
             show = self.ctrl.show
+            tracker = self.ctrl.tracker
+            supports_loop = bool(tracker is None or tracker.supports_loop_background)
             can_pause = bool(show and show.playing and show.can_pause)
+            self.btn_loop.set_sensitive(supports_loop)
             self.btn_pause.set_sensitive(can_pause)
             self.btn_pause.set_label("继续播放循环背景" if (can_pause and show.paused) else "暂停循环背景")
-            self.status_label.set_text(f"窗口追踪：{self.ctrl.tracker.status_note}")
-            if self.ctrl.tracker.name == "Wayland Fallback":
+            note = tracker.status_note if tracker is not None else "正在初始化"
+            self.status_label.set_text(f"窗口追踪：{note}")
+            if tracker is not None and tracker.name == "Wayland Fallback":
                 self.status_label.remove_css_class("agba-muted")
                 self.status_label.add_css_class("agba-warn")
             else:

@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 import fcntl
 import os
+import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -29,6 +31,7 @@ from subtitles import render_subtitle_to_png  # noqa: E402
 from tray import TrayIcon  # noqa: E402
 from window_tracker import (  # noqa: E402
     GNOME_DBUS_NAME,
+    BaseTracker,
     GnomeWaylandTracker,
     ProcessWatcher,
     TargetWindow,
@@ -38,6 +41,8 @@ from window_tracker import (  # noqa: E402
 
 APP_BUS_ID = "io.github.wynneceles.AntigravityBootAnimation"
 CTRL_DBUS_PATH = "/io/github/wynneceles/AntigravityBootAnimation/Control"
+_WATCH_IDLE_MS = 1000
+_WATCH_ACTIVE_MS = 500
 
 _CTRL_XML = f"""
 <node>
@@ -56,7 +61,7 @@ class Controller:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.config = Config.load()
-        self.tracker = create_tracker()
+        self.tracker: BaseTracker | None = None
         self.media: ResolvedMedia | None = None
         self.show: Show | None = None
         self.settings: SettingsWindow | None = None
@@ -68,10 +73,13 @@ class Controller:
         self._sleep_sub_id = 0
         self._gnome_sub_id = 0
         self._watch_timer_id = 0
+        self._watch_interval_ms = 0
         self._waiting_timer_id = 0
         self._waiting_pid = 0
         self._prerolled_intro = None
         self._hold = None
+        self._uninstalling = False
+        self._fallback_warned = False
 
         self.app = Gtk.Application(
             application_id=APP_BUS_ID,
@@ -112,6 +120,8 @@ class Controller:
     def _on_activate(self, _app: Gtk.Application) -> None:
         if self._hold is None:
             self._hold = self.app.hold()
+        if self.tracker is None:
+            self.tracker = create_tracker()
 
         Gst.init(None)
         try:
@@ -157,7 +167,7 @@ class Controller:
             f"常驻启动，开屏={self.config.play_intro} 循环背景={self.config.loop_background} "
             f"追踪={self.tracker.name} 转码={self.media.transcoded}"
         )
-        self._watch_timer_id = GLib.timeout_add(100, self._watch_tick)
+        self._schedule_watch_timer(_WATCH_ACTIVE_MS if self.watcher.active_pids else _WATCH_IDLE_MS)
         if self.args.settings:
             self.open_settings()
 
@@ -244,7 +254,9 @@ class Controller:
             return False
         old_tracker = self.tracker
         self.tracker = new_tracker
-        old_tracker.close()
+        self._fallback_warned = False
+        if old_tracker is not None:
+            old_tracker.close()
         self._wire_gnome_tracker()
         if self._gnome_sub_id:
             try:
@@ -258,6 +270,8 @@ class Controller:
 
     def _on_gnome_target_appeared(self, target: TargetWindow) -> None:
         if target.pid == os.getpid():
+            return
+        if self.tracker is not None and not self.tracker.can_track_windows:
             return
         if self.show is not None:
             return
@@ -284,7 +298,26 @@ class Controller:
             except Exception:
                 pass
 
+    def _schedule_watch_timer(self, interval_ms: int) -> bool:
+        if self._uninstalling:
+            if self._watch_timer_id:
+                GLib.source_remove(self._watch_timer_id)
+                self._watch_timer_id = 0
+            self._watch_interval_ms = 0
+            return False
+        if interval_ms == self._watch_interval_ms and self._watch_timer_id:
+            return False
+        self._watch_interval_ms = interval_ms
+        if self._watch_timer_id:
+            GLib.source_remove(self._watch_timer_id)
+        self._watch_timer_id = GLib.timeout_add(interval_ms, self._watch_tick)
+        return True
+
     def _watch_tick(self) -> bool:
+        if self._uninstalling:
+            self._watch_timer_id = 0
+            self._watch_interval_ms = 0
+            return GLib.SOURCE_REMOVE
         launched, all_exited = self.watcher.poll()
         if all_exited:
             if self._waiting_timer_id:
@@ -296,12 +329,20 @@ class Controller:
                 self.show.teardown()
         for pid in launched:
             self.config = Config.load()
+            if self.tracker is not None and not self.tracker.can_track_windows:
+                if not self._fallback_warned:
+                    self._fallback_warned = True
+                    log(f"检测到 Antigravity 启动 pid={pid}，但当前未连接窗口追踪后端（{self.tracker.status_note}），跳过自动全屏覆盖")
+                continue
             log(f"检测到 Antigravity 启动 pid={pid}，开屏={self.config.play_intro} 循环背景={self.config.loop_background}")
             if self.config.play_intro or self.config.loop_background:
                 self._wait_and_start(pid, with_intro=self.config.play_intro, exit_when_done=False)
-        return GLib.SOURCE_CONTINUE
+        desired = _WATCH_ACTIVE_MS if self.watcher.active_pids else _WATCH_IDLE_MS
+        return GLib.SOURCE_REMOVE if self._schedule_watch_timer(desired) else GLib.SOURCE_CONTINUE
 
     def _wait_and_start(self, pid: int, with_intro: bool, exit_when_done: bool) -> None:
+        if self.tracker is None:
+            return
         if self._waiting_timer_id:
             GLib.source_remove(self._waiting_timer_id)
             self._waiting_timer_id = 0
@@ -315,7 +356,7 @@ class Controller:
 
         def poll_window() -> bool:
             attempts[0] += 1
-            target = self.tracker.find_target(target_pid=pid, title_hint=self.args.target_title)
+            target = self.tracker.find_target(target_pid=pid, title_hint=self.args.target_title) if self.tracker else None
             if target is not None:
                 self._waiting_timer_id = 0
                 self._waiting_pid = 0
@@ -336,7 +377,7 @@ class Controller:
     def _start_show(self, target: TargetWindow, with_intro: bool, exit_when_done: bool) -> None:
         if self.show is not None:
             self.show.teardown()
-        assert self.media is not None
+        assert self.media is not None and self.tracker is not None
 
         prerolled = self._prerolled_intro if with_intro else None
         self._prerolled_intro = None
@@ -370,6 +411,11 @@ class Controller:
         self._refresh_ui()
 
     def start_on_current_window(self, with_intro: bool, exit_when_done: bool) -> bool:
+        if self.tracker is None:
+            return False
+        if not with_intro and not self.tracker.supports_loop_background:
+            log("当前窗口追踪后端不支持常驻循环背景")
+            return False
         target = self.tracker.find_target(title_hint=self.args.target_title)
         if target is None:
             return False
@@ -379,6 +425,12 @@ class Controller:
 
     def _run_test_mode(self) -> None:
         with_intro = not self.args.loop_only and self.args.play != "loop"
+        if not with_intro and self.tracker is not None and not self.tracker.supports_loop_background:
+            msg = "当前窗口追踪后端未连接，不支持开启全屏/常驻循环背景。"
+            log(msg)
+            print(msg, file=sys.stderr)
+            self.quit()
+            return
         if not self.start_on_current_window(with_intro=with_intro, exit_when_done=True):
             log("没找到正在运行的 Antigravity 窗口")
             print("没找到正在运行的 Antigravity 窗口（可用 --target-title 指定测试窗口）。", file=sys.stderr)
@@ -402,6 +454,8 @@ class Controller:
             "in_intro": bool(s and s.phase.value == "intro"),
             "can_pause": bool(s and s.can_pause),
             "paused": bool(s and s.paused),
+            "can_track_windows": bool(self.tracker is None or self.tracker.can_track_windows),
+            "supports_loop_background": bool(self.tracker is None or self.tracker.supports_loop_background),
         }
 
     def _refresh_ui(self) -> None:
@@ -435,6 +489,11 @@ class Controller:
 
     def preview_loop(self) -> None:
         self.config = Config.load()
+        if self.tracker is not None and not self.tracker.supports_loop_background:
+            note = self.tracker.status_note or "当前桌面尚未连接窗口追踪后端，暂不支持开启常驻循环背景。"
+            log(f"开启循环背景失败：{note}")
+            self._notify_desktop("无法开启循环背景", note, urgent=False)
+            return
         if not self.start_on_current_window(with_intro=False, exit_when_done=False):
             log("开启循环背景失败：没找到 Antigravity 窗口")
 
@@ -466,23 +525,146 @@ class Controller:
         except Exception as exc:
             log(f"打开设置文件失败：{exc}")
 
+    def _notify_desktop(self, title: str, body: str, urgent: bool = False) -> bool:
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            hints = {"urgency": GLib.Variant("y", 2 if urgent else 1)}
+            bus.call_sync(
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "Notify",
+                GLib.Variant(
+                    "(susssasa{sv}i)",
+                    (
+                        "Gemini 开机动画",
+                        0,
+                        "antigravity-boot-animation",
+                        title,
+                        body,
+                        [],
+                        hints,
+                        5000,
+                    ),
+                ),
+                GLib.VariantType("(u)"),
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            return True
+        except Exception:
+            pass
+        notify_bin = shutil.which("notify-send")
+        if notify_bin:
+            try:
+                cmd = [notify_bin, "-a", "Gemini 开机动画"]
+                if urgent:
+                    cmd += ["-u", "critical"]
+                cmd += [title, body]
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+                return res.returncode == 0
+            except Exception:
+                pass
+        return False
+
+    def _show_alert(self, message: str, detail: str, on_close: Callable[[], None] | None = None) -> None:
+        parent = self.settings.window if (self.settings is not None and self.settings.window.is_visible()) else None
+        dlg = Gtk.AlertDialog()
+        dlg.set_message(message)
+        dlg.set_detail(detail)
+        dlg.set_buttons(["确定"])
+        dlg.set_default_button(0)
+
+        def _done(dialog: Gtk.AlertDialog, res) -> None:
+            try:
+                dialog.choose_finish(res)
+            except Exception:
+                pass
+            if on_close is not None:
+                on_close()
+
+        dlg.choose(parent, None, _done)
+
     def uninstall(self) -> None:
+        if self._uninstalling:
+            return
+        script = linux_root() / "uninstall.sh"
+        bash_bin = shutil.which("bash") or ("/bin/bash" if Path("/bin/bash").is_file() else None)
+        if not script.is_file():
+            msg = f"找不到卸载脚本：{script}"
+            log(f"卸载失败：{msg}")
+            notified = self._notify_desktop("Antigravity 开机动画卸载失败", msg, urgent=True)
+            if not notified or (self.settings is not None and self.settings.window.is_visible()):
+                self._show_alert("卸载失败", msg)
+            return
+        if not bash_bin:
+            msg = "未找到 bash，无法执行卸载脚本。"
+            log(f"卸载失败：{msg}")
+            notified = self._notify_desktop("Antigravity 开机动画卸载失败", msg, urgent=True)
+            if not notified or (self.settings is not None and self.settings.window.is_visible()):
+                self._show_alert("卸载失败", msg)
+            return
+
+        self._uninstalling = True
+        if self._watch_timer_id:
+            GLib.source_remove(self._watch_timer_id)
+            self._watch_timer_id = 0
+            self._watch_interval_ms = 0
+        if self._waiting_timer_id:
+            GLib.source_remove(self._waiting_timer_id)
+            self._waiting_timer_id = 0
+            self._waiting_pid = 0
+        self._dispose_prerolled()
         if self.show is not None:
             self.show.teardown()
-        script = linux_root() / "uninstall.sh"
-        if script.is_file():
-            subprocess.Popen(
-                ["/bin/sh", str(script), "--from-app"],
-                start_new_session=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        self.quit()
+
+        cmd = [bash_bin, str(script), "--from-app", "--skip-pid", str(os.getpid())]
+
+        def worker() -> None:
+            ok = False
+            detail = ""
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                out = (res.stdout or "").strip()
+                err = (res.stderr or "").strip()
+                if res.returncode == 0:
+                    ok = True
+                    detail = err
+                else:
+                    detail = err or out or f"卸载脚本退出码 {res.returncode}"
+            except Exception as exc:
+                detail = str(exc)
+            GLib.idle_add(self._on_uninstall_finished, ok, detail)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_uninstall_finished(self, ok: bool, detail: str) -> bool:
+        if ok:
+            body = "已删除程序文件、开机自启、设置、缓存、日志与桌面插件。Antigravity 本身未受影响。"
+            if detail:
+                body = f"{body}\n提示：{detail}"
+            notified = self._notify_desktop("Antigravity 开机动画已卸载", body, urgent=False)
+            if not notified or (self.settings is not None and self.settings.window.is_visible()):
+                self._show_alert("Antigravity 开机动画已卸载", body, on_close=self.quit)
+            else:
+                self.quit()
+            return False
+
+        self._uninstalling = False
+        log(f"卸载失败：{detail}")
+        err_body = f"卸载脚本执行失败：{detail}"
+        notified = self._notify_desktop("Antigravity 开机动画卸载失败", err_body, urgent=True)
+        if not notified or (self.settings is not None and self.settings.window.is_visible()):
+            self._show_alert("卸载失败", err_body)
+        self._schedule_watch_timer(_WATCH_ACTIVE_MS if self.watcher.active_pids else _WATCH_IDLE_MS)
+        return False
 
     def quit(self) -> None:
         if self._watch_timer_id:
             GLib.source_remove(self._watch_timer_id)
             self._watch_timer_id = 0
+            self._watch_interval_ms = 0
         if self._waiting_timer_id:
             GLib.source_remove(self._waiting_timer_id)
             self._waiting_timer_id = 0
@@ -510,7 +692,9 @@ class Controller:
             except Exception:
                 pass
             self._ctrl_name_id = 0
-        self.tracker.close()
+        if self.tracker is not None:
+            self.tracker.close()
+            self.tracker = None
         if self._lock_fh is not None:
             try:
                 self._lock_fh.close()

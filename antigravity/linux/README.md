@@ -17,8 +17,8 @@
 - 🪟 **多桌面环境窗口跟随**：
   - **X11（任意桌面）**：原生 Xlib + XShape 跟随窗口位置、大小、遮挡层级与点击穿透
   - **GNOME Wayland（Ubuntu 24.04 / 26.04、Fedora 等，GNOME 45–50）**：配套安装轻量 GNOME Shell 扩展，精确同步位置、尺寸、工作区、最小化、Overview 隐藏与堆叠层级（不盖住压在 Antigravity 上方的其他窗口）
-  - **KDE Plasma Wayland（KWin 5/6）**：通过 KWin Scripting D-Bus 动态加载跟随脚本
-  - **Hyprland**：通过 `hyprctl` IPC 定位与跟随
+  - **KDE Plasma Wayland（KWin 5/6）**：通过 KWin Scripting D-Bus 动态加载跟随脚本（跟随移动、缩放、最小化、切桌面与遮挡层级）
+  - **Hyprland**：通过 Hyprland Unix Socket IPC（必要时回退 `hyprctl`）定位与跟随，支持切工作区自动隐藏
 
 ## 依赖准备
 
@@ -61,7 +61,7 @@ cd ai-boot-animations/antigravity/linux
 ./install.sh 你的开屏.mp4 你的循环.mp4
 ```
 
-> **GNOME Wayland 提示**：首次安装配套 GNOME Shell 扩展后，需要**注销并重新登录一次桌面**（Wayland 仅在会话启动时加载新安装的扩展），之后窗口移动、遮挡、最小化即可完全精确跟随；重登前仍可通过通用浮层模式预览和调参。
+> **GNOME Wayland 提示**：首次安装配套 GNOME Shell 扩展后，需要**注销并重新登录一次桌面**（Wayland 仅在会话启动时加载新安装的扩展），之后窗口移动、遮挡、最小化即可完全精确跟随；重登前不会自动铺满全屏或开启常驻循环背景，仍可在托盘/设置窗口调参，或手动预览非全屏且点击穿透的开屏动画。
 
 ## 配置文件与日志
 
