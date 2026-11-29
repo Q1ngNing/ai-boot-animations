@@ -505,7 +505,7 @@ final class Show {
         // 最小化的神灯效果会把窗口拧成漏斗形，矩形视频怎么跟都对不上，干脆先藏起来；
         // 用户自己拖动、拉伸窗口时鼠标是按着的，照常跟随
         let mouseDown = NSEvent.pressedMouseButtons & 1 != 0
-        if t.cocoaFrame != lastFrame {
+        if t.cocoaFrame != lastFrame && t.number == lastTarget {   // 换跟另一个主窗口不算系统动画，直接跳过去
             if !mouseDown && !sysAnim && overlay.isVisible { log("窗口在做系统动画，浮层先藏起来"); sysAnim = true }
             if sysAnim { stableSince = Date(); lastFrame = t.cocoaFrame }
         }

@@ -546,7 +546,7 @@ final class Show {
             return 0.1   // 最小化时也 0.1 秒查一次：1 秒的话从 Dock 还原后背景要多等将近 1 秒才回来
         }
         let now = ProcessInfo.processInfo.systemUptime
-        let frameChanged = t.cocoaFrame != lastFrame
+        let frameChanged = t.cocoaFrame != lastFrame && t.number == lastTarget   // 换跟另一个主窗口不算系统动画，直接跳过去
         let mouseDown = NSEvent.pressedMouseButtons & 1 != 0
         if mouseDown && (frameChanged || now <= dragTrackingUntil) {
             dragTrackingUntil = now + Self.dragReleaseGrace
@@ -596,7 +596,7 @@ final class Show {
                 overlay.order(.below, relativeTo: d)
             }
             if t.number != lastTarget { lastTarget = t.number; log("跟随窗口 \(t.number)") }
-            return t.fullyCovered ? 0.5 : 1.0 / 60   // 主窗口被别的 App 整个盖住时不用掐时间
+            return 1.0 / 60
         }
         let level: NSWindow.Level = !t.coveredByOtherApp && !t.ownDialogAbove && !otherJustActivated ? .floating : .normal
         // 先把层级定好再显示，直接排到最终位置，不经过「先到最前面、再退回 DeepSeek Harness 上方」的中间状态
