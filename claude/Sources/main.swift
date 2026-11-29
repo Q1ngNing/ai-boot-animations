@@ -110,7 +110,7 @@ struct TargetWindow {
 }
 
 /// preferred：上次跟随的窗口号。它还在屏上就继续跟它，不因为弹出更大的同 App 窗口（选文件面板等）就换目标
-func findClaudeWindow(pid: pid_t, preferred: Int? = nil, overlayNumber: Int? = nil) -> TargetWindow? {
+func findClaudeWindow(pid: pid_t, preferred: Int? = nil, overlayNumber: Int? = nil, allowSwitch: Bool = true) -> TargetWindow? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                 kCGNullWindowID) as? [[String: Any]] else { return nil }
     var best: (Int, CGRect)?
@@ -130,6 +130,7 @@ func findClaudeWindow(pid: pid_t, preferred: Int? = nil, overlayNumber: Int? = n
     let me = getpid()
     var covered = false
     var ownDialog = false
+    var frontMain: Int?   // 排在当前目标前面、又压着它的同 App 大窗：用户点了另一个主窗口
     var dialogNumber: Int?
     var overlaySeen = false
     var overlayAboveDialog = false
@@ -147,6 +148,14 @@ func findClaudeWindow(pid: pid_t, preferred: Int? = nil, overlayNumber: Int? = n
             let overlap = bounds.intersection(r)
             // 透明度掉到 0.98 以下 = 对话框正在收回/淡出：当它已经关了，浮层马上回来，不等收回动画走完（等完再回来就会先看到一下黑底）
             let dialogAlpha = w[kCGWindowAlpha as String] as? Double ?? 1
+            // 像对话框的才让：sheet（水平居中、顶边挂在主窗口顶上）或比主窗口小一圈的独立面板。
+            // 两样都不像、又大到能当主窗口 = 用户把同 App 的另一个主窗口提到了前面，改跟它，别把它当对话框
+            let sheetLike = abs(bounds.midX - r.midX) <= 4 && bounds.minY >= r.minY - 2 && bounds.minY <= r.minY + 80
+            let smallPanel = bounds.width <= r.width && bounds.height <= r.height && bounds.width * bounds.height <= r.width * r.height * 0.7
+            if !sheetLike && !smallPanel && dialogAlpha >= 0.98 && bounds.width >= 300 && bounds.height >= 200 && overlap.width >= 20 && overlap.height >= 20 {
+                if frontMain == nil { frontMain = number }
+                continue
+            }
             if dialogAlpha >= 0.98, bounds.width >= 80, bounds.height >= 40, overlap.width >= 20, overlap.height >= 20 {
                 ownDialog = true
                 if dialogNumber == nil { dialogNumber = number; overlayAboveDialog = overlaySeen }
@@ -155,6 +164,7 @@ func findClaudeWindow(pid: pid_t, preferred: Int? = nil, overlayNumber: Int? = n
         }
         if bounds.intersects(r) { covered = true }
     }
+    if allowSwitch, let frontMain { return findClaudeWindow(pid: pid, preferred: frontMain, overlayNumber: overlayNumber, allowSwitch: false) }   // 只换一次，不来回递归
     // CG 坐标原点在主屏左上角，Cocoa 在主屏左下角
     let y = primary.frame.height - r.origin.y - r.height
     return TargetWindow(number: num, cocoaFrame: NSRect(x: r.origin.x, y: y, width: r.width, height: r.height),
@@ -355,7 +365,9 @@ final class Show {
     var inLoopAudio = false
     var endObserver: NSObjectProtocol?
     var lastTarget = -1
-    var lastOwnDialog = false
+    var lastDialogKey = ""      // 「主窗口号/对话框号」，没对话框时为空
+    var dialogSince = Date()     // 这个对话框什么时候出现的
+    var followSkip = 0
     var dialogOrderTries = 0      // 已经试过几次把浮层排到对话框下面
     var hiddenForDialog = false   // 排不下去（sheet 挂在主窗口上）：对话框开着期间先把浮层藏起来
     var lastFrame = NSRect.zero
@@ -479,10 +491,13 @@ final class Show {
     /// 跟着 Claude 窗口移动/缩放，并保持正好压在它上面（不会盖到别的 App 的窗口）
     func follow() {
         guard phase != .done else { return }
+        // 浮层为对话框藏起来超过 1 秒：每 4 次才查一次窗口列表（约 15 次/秒），关对话框时晚几十毫秒露面也不会闪黑
+        if hiddenForDialog && Date().timeIntervalSince(dialogSince) >= 1 { followSkip += 1; if followSkip % 4 != 0 { return } }
         guard let t = findClaudeWindow(pid: pid, preferred: lastTarget >= 0 ? lastTarget : nil,
                                        overlayNumber: overlay.windowNumber) else {
             if overlay.isVisible { overlay.orderOut(nil) }
             sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
+            hiddenForDialog = false; lastDialogKey = ""   // 目标离屏：对话框状态清掉，回来时重新判断
             if NSRunningApplication(processIdentifier: pid) == nil { finish(fast: true) }
             return
         }
@@ -510,8 +525,11 @@ final class Show {
         // 别的 App 刚到前台的 0.3 秒内先不升（它的窗口可能正要盖上来，窗口列表还没反映）；Claude 自己在前台不受限
         let otherJustActivated = frontPID != pid && Date().timeIntervalSince(lastOtherActivation) < 0.3
         // Claude 自己弹出选文件面板、对话框时也降回普通层级、紧贴主窗口上方，让这些小窗露在浮层上面；关掉后恢复
-        if t.ownDialogAbove != lastOwnDialog {
-            lastOwnDialog = t.ownDialogAbove; dialogOrderTries = 0
+        let dialogKey = t.ownDialogAbove ? "\(t.number)/\(t.ownDialogNumber ?? -1)" : ""
+        if dialogKey != lastDialogKey {
+            // 连着换了一个对话框、或换了主窗口：隐藏状态和重试次数都从头来，不沿用上一个对话框的
+            if hiddenForDialog && !lastDialogKey.isEmpty && !dialogKey.isEmpty { hiddenForDialog = false }
+            lastDialogKey = dialogKey; dialogOrderTries = 0; dialogSince = Date()
             log(t.ownDialogAbove ? "Claude 弹出对话框，浮层让到它下面" : "对话框关了，浮层恢复")
             if !t.ownDialogAbove && hiddenForDialog { hiddenForDialog = false }   // 下面照常重新显示
         }
