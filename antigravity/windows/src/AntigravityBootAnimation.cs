@@ -1239,6 +1239,7 @@ namespace AntigravityBootAnimation
             CheckRetire(now);
             DevHooks(now);
             CheckIdle(now);
+            ApplyPause(false); // 两种原因都登记完再统一决定停不停；被时机保护推迟的自动暂停也在这里尽快补上
             if (pendingAt > 0 && now >= pendingAt && !hidden && !paused && phase == Phase.Revealed && introGone) // 暂停时先不重建，继续播放后再补
             {
                 pendingAt = RebuildLoops(pendingWhy) ? 0 : now + 1000; // 被退避挡住就过一秒再问
@@ -1647,6 +1648,7 @@ namespace AntigravityBootAnimation
             if (phase != Phase.Revealed) return;
             if (p && paused && !userPaused) Log.W("自动暂停期间用户点了暂停：转成手动暂停，之后不会自动接着放");
             userPaused = p;
+            if (!p) CheckCover(); // 先重新量一次遮挡：刚被盖住、每秒检查还没轮到时，也算在这次「继续」里，不会下一秒又被停掉
             int active = autoWhy & ~autoMuted;
             if (!p && active != 0)
             {
@@ -1656,14 +1658,14 @@ namespace AntigravityBootAnimation
             ApplyPause(true);
         }
 
-        /// 自动暂停原因成立 / 消失；CheckIdle、CheckCover 每秒各调一次。读不到情况时调用方不要调，原因保持原样
+        /// 自动暂停原因成立 / 消失；CheckIdle、CheckCover 每秒各调一次。读不到情况时调用方不要调，原因保持原样。
+        /// 这里只登记，停不停由 Tick 里随后的 ApplyPause 统一决定（同一轮一个原因消失、另一个出现时不会先放一下再停）
         void SetAutoReason(int why, bool on, string log)
         {
             bool was = (autoWhy & why) != 0;
             if (on) autoWhy |= why;
             else { autoWhy &= ~why; autoMuted &= ~why; }   // 原因消失：用户对它点过的「继续」也作废，下次再出现照常暂停
             if (on != was) Log.W(log);
-            ApplyPause(false);
         }
 
         static string AutoWhyText(int why)
@@ -1688,7 +1690,7 @@ namespace AntigravityBootAnimation
             {
                 if (swapFrom != null) FinishSwap();   // 正在接缝：先接完
                 if (handTo != null) { handTo.Pause(); handTo.Position = TimeSpan.Zero; handFrom = null; handTo = null; } // 正在重叠交接：新的退回待命
-                foreach (var m in new[] { intro, loopA, loopB })
+                foreach (var m in new[] { intro, loopA, loopB, retiring }) // retiring：重建时还盖在最上面的旧画面（只有手动暂停会赶上它，自动暂停等重建完）
                     if (m != null) { try { m.Pause(); } catch { } }
                 paused = true;
             }
