@@ -1373,10 +1373,6 @@ namespace ClaudeBootAnimation
 
         // 覆盖检查计时器时间，每次触发就+1000ms，等时间匹配
         long nextCheckCoverTime;
-        // 遮挡消失的时候，是否由覆盖检查器恢复
-        // true 代表暂停为检查器设置
-        // false 代表为手动暂停
-        bool resumeOnUncover;
 
         /// 每秒估算浮层被更上层窗口盖住的面积；多个窗口重叠的部分只算一次
         void CheckCover()
@@ -1432,15 +1428,11 @@ namespace ClaudeBootAnimation
                     foreach (var r in visible.GetRegionScans(transform)) remaining += r.Width * r.Height;
                 // 剩余的部分小于10%，也就是遮住90%以上
                 bool covered = remaining <= (double)(box.Right - box.Left) * (box.Bottom - box.Top) * 0.1;
-                if (covered && !paused)
-                {
-                    SetPaused(true);
-                    resumeOnUncover = paused;
-                }
-                else if (!covered && resumeOnUncover)
-                    SetPaused(false);
+                // 这里只登记「被遮挡」这个原因；停不停、什么时候接着放由 ApplyPause 统一决定（用户手动的优先）
+                SetAutoReason(AutoCovered, covered, covered ? "浮层被上层窗口盖住九成以上" : "浮层露出来了");
                 // 已暂停时可能刚切到新播放器，每秒重新确认它也停住了。
-                if (covered)
+                // 只在真的停着时才补：用户手动点了「继续」时，盖着也照样放
+                if (paused)
                     foreach (var m in new[] { intro, loopA, loopB })
                         if (m != null) { try { m.Pause(); } catch { } }
             }
@@ -1618,7 +1610,6 @@ namespace ClaudeBootAnimation
         // 循环背景只是装饰：没人操作够久就自动暂停（画面停在当前帧），播放器不放了系统才按电源设置熄屏；一碰键盘鼠标马上接着放。
         // 用户自己点的暂停不受影响，回来也不会被自动接着放
         public static int IdlePauseLeadSec = 15;   // 离「关显示器时间」还剩这么多秒没人操作就暂停；熄屏时间不到 1 分钟时改为过一半就暂停
-        bool idlePaused;
         long nextIdleCheckMs, nextPowerReadMs;
         int displayOffSec;
 
@@ -1628,37 +1619,71 @@ namespace ClaudeBootAnimation
             nextIdleCheckMs = now + 1000;
             if (now >= nextPowerReadMs) { displayOffSec = Native.DisplayOffAfterSec(); nextPowerReadMs = now + 60000; }
             long idle = Native.IdleMs();
-            if (idle < 0) return;
+            if (idle < 0) return;   // 读不到：不知道有没有人，原因保持原样
             long limit = displayOffSec >= 60 ? (displayOffSec - IdlePauseLeadSec) * 1000L : displayOffSec * 500L;
-            if (idlePaused)
-            {
-                if (!paused) { idlePaused = false; return; }                   // 被别的路子接着放了
-                if (displayOffSec > 0 && idle >= limit) return;                  // 还是没人
-                idlePaused = false;
-                Log.W(displayOffSec > 0 ? "有人操作了，自动接着放循环背景" : "关显示器改成了「从不」，自动接着放循环背景");
-                SetPaused(false);
-                return;
-            }
-            if (displayOffSec <= 0 || idle < limit || paused || phase != Phase.Revealed || !introGone || waitFrame) return;
-            // 正在重建 / 接缝时旧播放器还在放、暂停管不到它，等弄完下一秒再说。等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后
-            if (retiring != null || swapFrom != null) return;
-            Log.W("已 " + (idle / 1000) + " 秒没人操作（系统 " + displayOffSec + " 秒不操作关显示器），自动暂停循环背景，不挡熄屏");
-            SetPaused(true);
-            idlePaused = paused;
+            bool away = displayOffSec > 0 && idle >= limit;
+            SetAutoReason(AutoIdle, away, away ? "已 " + (idle / 1000) + " 秒没人操作（系统 " + displayOffSec + " 秒不操作关显示器），不挡熄屏"
+                                               : displayOffSec > 0 ? "有人操作了" : "关显示器改成了「从不」");
         }
 
         // ── 暂停循环背景：画面停在当前这一帧，背景照样盖着；再点继续 ──
         // 画面被遮挡足够部分时也暂停
-        bool paused;
-        public bool Paused { get { return paused && !idlePaused; } }
+        // 暂停有两种来历，合起来算一个结果：
+        //   用户手动暂停（userPaused）：自动逻辑永远不替他接着放；
+        //   自动暂停原因（autoWhy）：没人操作（#7）、被上层窗口遮挡（#17），可以同时成立；任一成立就停，全部消失才自动接着放。
+        // 用户在自动暂停期间手动点「继续」：当时成立的原因记进 autoMuted 先不管，等这个原因消失一次、再出现时才重新生效
+        // （比如先露出来再被盖住），不会再「点了继续一秒后又被停掉」。
+        // 托盘菜单只显示用户手动的暂停（Paused），自动暂停不显示
+        const int AutoIdle = 1, AutoCovered = 2;
+        bool paused;        // 播放器现在实际停着没有
+        bool userPaused;
+        int autoWhy, autoMuted;
+        public bool Paused { get { return userPaused; } }
+
+        /// 用户在托盘菜单里点「暂停 / 继续」
         public void SetPaused(bool p)
         {
-            if (idlePaused) { idlePaused = false; if (p == paused) return; } // 自动暂停时用户在菜单里点了「暂停」：转成用户自己的暂停，回来也不自动接着放
-            // 默认为不接管，在接管逻辑中会手动将这个设为true来保证自己的操控权
             if (phase != Phase.Revealed) return;
-            resumeOnUncover = false;
-            if (p == paused) return;
-            if (p)
+            if (p && paused && !userPaused) Log.W("自动暂停期间用户点了暂停：转成手动暂停，之后不会自动接着放");
+            userPaused = p;
+            int active = autoWhy & ~autoMuted;
+            if (!p && active != 0)
+            {
+                Log.W("用户手动继续：" + AutoWhyText(active) + "这个原因先不管，等它消失后再出现才重新自动暂停");
+                autoMuted |= active;
+            }
+            ApplyPause(true);
+        }
+
+        /// 自动暂停原因成立 / 消失；CheckIdle、CheckCover 每秒各调一次。读不到情况时调用方不要调，原因保持原样
+        void SetAutoReason(int why, bool on, string log)
+        {
+            bool was = (autoWhy & why) != 0;
+            if (on) autoWhy |= why;
+            else { autoWhy &= ~why; autoMuted &= ~why; }   // 原因消失：用户对它点过的「继续」也作废，下次再出现照常暂停
+            if (on != was) Log.W(log);
+            ApplyPause(false);
+        }
+
+        static string AutoWhyText(int why)
+        {
+            var parts = new List<string>();
+            if ((why & AutoIdle) != 0) parts.Add("没人操作");
+            if ((why & AutoCovered) != 0) parts.Add("被遮挡");
+            return string.Join("、", parts.ToArray());
+        }
+
+        /// 按「手动暂停 + 自动原因」算出该不该停，跟现在不一样才动播放器
+        void ApplyPause(bool byUser)
+        {
+            if (phase != Phase.Revealed) return;
+            int active = autoWhy & ~autoMuted;
+            bool want = userPaused || active != 0;
+            if (want == paused) return;
+            // 自动暂停的时机保护：开屏还没走完、还没出第一帧、正在重建 / 接缝时旧播放器还在放、暂停管不到它，等下一秒再说。
+            // 等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后。自动接着放、用户手动操作都不挡
+            if (want && !byUser && (!introGone || waitFrame || retiring != null || swapFrom != null)) return;
+            if (want)
             {
                 if (swapFrom != null) FinishSwap();   // 正在接缝：先接完
                 if (handTo != null) { handTo.Pause(); handTo.Position = TimeSpan.Zero; handFrom = null; handTo = null; } // 正在重叠交接：新的退回待命
@@ -1673,7 +1698,8 @@ namespace ClaudeBootAnimation
                 else if (activeLoop != null) activeLoop.Play();
                 lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1; // 卡住检测从现在重新算
             }
-            Log.W(p ? "暂停循环背景" : "继续播放循环背景");
+            Log.W((want ? "暂停循环背景" : "继续播放循环背景")
+                + (byUser ? "（手动）" : want ? "（自动：" + AutoWhyText(active) + "）" : "（自动）"));
         }
 
         /// 测试用：把 Claude 窗口那块屏幕截下来
