@@ -716,9 +716,9 @@ final class Show {
         staticToken += 1
         let token = staticToken
         log("静态背景关掉，恢复循环背景")
+        rampTimer?.invalidate()
+        inLoopAudio = true; player.volume = 0   // 循环段静音（从开屏尾巴直接跳过来时也一样）
         if player.currentItem == nil {
-            rampTimer?.invalidate()
-            inLoopAudio = true; player.volume = 0   // 循环段静音
             let it = AVPlayerItem(asset: timeline.asset)
             item = it
             observeEnd(of: it)
