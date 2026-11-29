@@ -147,6 +147,8 @@ namespace AntigravityBootAnimation
     /// 双显卡笔记本上 Windows 默认让新程序用核显，播 4K 视频会掉帧。
     /// 启动时检查有没有两块以上显卡：有，就在「设置 → 系统 → 显示 → 图形」里把本程序设为「高性能」（等同用户手动去选）。
     /// 用户自己在那里选过（不管选了什么）就不再动；只有一块显卡什么都不做。卸载时 uninstall.ps1 会删掉这一项。
+    /// 双显卡机器差别很大（有的屏幕接在核显上，独显画完还要再搬一道，反而更费 CPU，#9），
+    /// 所以托盘菜单和设置窗口里可以自己选「让 Windows 决定 / 省电 / 高性能」，选完自动重启小程序生效。
     public static class GpuPref
     {
         const string Key = @"Software\Microsoft\DirectX\UserGpuPreferences";
@@ -160,13 +162,58 @@ namespace AntigravityBootAnimation
                     if (k == null) return;
                     var cur = k.GetValue(exe) as string;
                     if (cur != null) { Log.W("显卡偏好已有设置（" + cur + "），不改动"); return; }
-                    var gpus = ListGpus();
+                    var gpus = ListGpus(); GpuPref.gpus = gpus;
                     if (gpus.Count < 2) { Log.W("显卡：" + (gpus.Count == 0 ? "未识别" : string.Join("、", gpus)) + "，不用切换独显"); return; }
                     k.SetValue(exe, "GpuPreference=2;", RegistryValueKind.String);
                     Log.W("检测到多块显卡（" + string.Join("、", gpus) + "），已设为用高性能显卡渲染");
                 }
             }
             catch (Exception ex) { Log.W("独显设置失败：" + ex.Message); }
+        }
+
+        /// 用户手动选的渲染显卡：0 = 让 Windows 决定，1 = 省电（核显），2 = 高性能（独显）；-1 = 还没设过
+        public static int Current()
+        {
+            try
+            {
+                string exe = Process.GetCurrentProcess().MainModule.FileName;
+                using (var k = Registry.CurrentUser.OpenSubKey(Key))
+                {
+                    var cur = k == null ? null : k.GetValue(exe) as string;
+                    if (cur == null) return -1;
+                    var m = System.Text.RegularExpressions.Regex.Match(cur, @"GpuPreference=(\d)");
+                    return m.Success ? int.Parse(m.Groups[1].Value) : -1;
+                }
+            }
+            catch { return -1; }
+        }
+
+        /// 写进「设置 → 系统 → 显示 → 图形」里本程序的那一项（和用户在系统设置里手动选一样），下次启动生效
+        public static bool Set(int pref)
+        {
+            try
+            {
+                string exe = Process.GetCurrentProcess().MainModule.FileName;
+                using (var k = Registry.CurrentUser.CreateSubKey(Key))
+                {
+                    if (k == null) return false;
+                    k.SetValue(exe, "GpuPreference=" + pref + ";", RegistryValueKind.String);
+                }
+                Log.W("渲染显卡改为：" + Name(pref));
+                return true;
+            }
+            catch (Exception ex) { Log.W("渲染显卡设置失败：" + ex.Message); return false; }
+        }
+
+        public static readonly string[] Names = { "让 Windows 决定", "省电（核显）", "高性能（独显）" };
+        public static string Name(int pref) { return pref >= 0 && pref < Names.Length ? Names[pref] : "未设置"; }
+
+        /// 有两块以上真实显卡才显示切换项（只有一块时选什么都一样）
+        static List<string> gpus;
+        public static bool HasChoice()
+        {
+            try { if (gpus == null) gpus = ListGpus(); } catch { gpus = new List<string>(); }
+            return gpus.Count >= 2;
         }
 
         /// 列出真实显卡（排除远程桌面、虚拟显示器这类假适配器）
@@ -301,6 +348,43 @@ namespace AntigravityBootAnimation
         // GW_HWNDPREV
         // 传给GetWindow，获取当前窗口上方的
         public const uint LWA_ALPHA = 2, GW_OWNER = 4, GW_HWNDPREV = 3;
+        public const long WS_EX_TOPMOST = 0x8;
+        [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO li);
+        [StructLayout(LayoutKind.Sequential)] struct SYSTEM_POWER_STATUS { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
+        [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);
+        [DllImport("powrprof.dll")] static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr scheme);
+        [DllImport("powrprof.dll")] static extern uint PowerReadACValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint v);
+        [DllImport("powrprof.dll")] static extern uint PowerReadDCValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint v);
+        [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+        static readonly Guid GUID_VIDEO_SUBGROUP = new Guid("7516B95F-F776-4464-8C53-06167F40CC99");
+        static readonly Guid GUID_VIDEO_POWERDOWN_TIMEOUT = new Guid("3C0BC021-C8A8-4E07-A973-6B14CBCB2B7E");
+
+        /// 用户多久没碰键盘鼠标了，毫秒
+        public static long IdleMs()
+        {
+            var li = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+            if (!GetLastInputInfo(ref li)) return -1;   // 读不到：调用方当作不知道，不暂停也不恢复
+            return unchecked((uint)Environment.TickCount - li.dwTime);
+        }
+
+        /// 当前电源计划里「多久不操作就关显示器」（插电 / 用电池分开），秒；设成「从不」或读不到返回 0
+        public static int DisplayOffAfterSec()
+        {
+            IntPtr scheme = IntPtr.Zero;
+            try
+            {
+                if (PowerGetActiveScheme(IntPtr.Zero, out scheme) != 0) return 0;
+                Guid sub = GUID_VIDEO_SUBGROUP, set = GUID_VIDEO_POWERDOWN_TIMEOUT; uint v;
+                SYSTEM_POWER_STATUS ps;
+                bool battery = GetSystemPowerStatus(out ps) && ps.ACLineStatus == 0;
+                uint r = battery ? PowerReadDCValueIndex(IntPtr.Zero, scheme, ref sub, ref set, out v)
+                                 : PowerReadACValueIndex(IntPtr.Zero, scheme, ref sub, ref set, out v);
+                return r == 0 && v > 0 ? (int)Math.Min(v, 86400u) : 0;
+            }
+            catch { return 0; }
+            finally { if (scheme != IntPtr.Zero) LocalFree(scheme); }
+        }
 
         public static long GetLong(IntPtr h, int i) { return IntPtr.Size == 8 ? GetWindowLongPtr64(h, i).ToInt64() : GetWindowLong32(h, i); }
         // 判断一个窗口是否为全透明
@@ -669,6 +753,7 @@ namespace AntigravityBootAnimation
             EnsureOverlayStyle(true); // WPF 显示窗口时会重写扩展样式，显示后再补一次
             if (top != null) top.Show();
             Follow(true);
+            StackAboveTarget(); // #16：刚显示出来的浮层在所有普通窗口最上面，挪回目标窗口正上方
             long st = Native.GetLong(overlayH, Native.GWL_EXSTYLE);
             Log.W("浮层样式 0x" + st.ToString("X") + " layered=" + ((st & Native.WS_EX_LAYERED) != 0 ? 1 : 0) + " mode=" + Dev.OverlayMode);
 
@@ -821,6 +906,7 @@ namespace AntigravityBootAnimation
         {
             var m = s as MediaElement;
             if (m == null || m != activeLoop || phase == Phase.Done) return; // 已经换下去的、或已经重建掉的旧播放器，不理它
+            if (paused) return; // 暂停期间迟到的放完通知不接棒；继续播放后看门狗发现停在最后一帧会手动接上
             SwapLoop(m, OtherLoop(m));
         }
 
@@ -1152,6 +1238,7 @@ namespace AntigravityBootAnimation
             }
             CheckRetire(now);
             DevHooks(now);
+            CheckIdle(now);
             if (pendingAt > 0 && now >= pendingAt && !hidden && !paused && phase == Phase.Revealed && introGone) // 暂停时先不重建，继续播放后再补
             {
                 pendingAt = RebuildLoops(pendingWhy) ? 0 : now + 1000; // 被退避挡住就过一秒再问
@@ -1267,6 +1354,22 @@ namespace AntigravityBootAnimation
             int cmd = show ? 4 /*SW_SHOWNOACTIVATE*/ : 0 /*SW_HIDE*/;
             if (overlayH != IntPtr.Zero) Native.ShowWindow(overlayH, cmd);
             if (topH != IntPtr.Zero) Native.ShowWindow(topH, cmd);
+            if (show) StackAboveTarget(); // #16：重新显示也会被放到最上面
+        }
+
+        /// 把浮层挪到目标窗口正上方（只改前后顺序，不动位置、不抢焦点）。
+        /// #16：浮层新建或重新显示时，Windows 会把它放到所有普通窗口的最上面。设成附属窗口只保证它在目标窗口之上、不保证紧挨着，
+        /// 所以目标窗口被别的窗口（比如另一个开机动画的目标窗口）压着时，浮层会盖到那个窗口上面，直到点一下窗口、系统重排才回去
+        void StackAboveTarget()
+        {
+            if (overlayH == IntPtr.Zero || !Native.IsWindow(Target.Hwnd)) return;
+            IntPtr prev = Native.GetWindow(Target.Hwnd, Native.GW_HWNDPREV);   // 紧挨在目标窗口上面的那个窗口
+            if (prev == overlayH) return;                                       // 已经紧贴着
+            // 上面是置顶窗口（目标自己不是）：目标就是普通窗口里最上面的，浮层放到普通窗口最上面即可；插到置顶窗口后面会把浮层也变成置顶
+            if (prev != IntPtr.Zero && (Native.GetLong(prev, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) != 0
+                && (Native.GetLong(Target.Hwnd, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) == 0) prev = IntPtr.Zero;
+            // 插到 prev 后面 = 紧贴在目标窗口上面；prev 为 0 时就是 HWND_TOP。不带 NOOWNERZORDER 的话目标窗口会被一起拽上来
+            Native.SetWindowPos(overlayH, prev, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
         }
 
         // 覆盖检查计时器时间，每次触发就+1000ms，等时间匹配
@@ -1511,12 +1614,47 @@ namespace AntigravityBootAnimation
         public bool InIntro { get { return phase == Phase.Intro; } }
         public bool CanPause { get { return phase == Phase.Revealed; } }
 
+        // ── #7：没人用电脑时暂停循环背景，不挡显示器熄屏 ──
+        // WPF 的视频播放器（底层是 Windows Media Player）放视频时会一直告诉系统「有人在看视频」，显示器到点也不熄。
+        // 循环背景只是装饰：没人操作够久就自动暂停（画面停在当前帧），播放器不放了系统才按电源设置熄屏；一碰键盘鼠标马上接着放。
+        // 用户自己点的暂停不受影响，回来也不会被自动接着放
+        public static int IdlePauseLeadSec = 15;   // 离「关显示器时间」还剩这么多秒没人操作就暂停；熄屏时间不到 1 分钟时改为过一半就暂停
+        bool idlePaused;
+        long nextIdleCheckMs, nextPowerReadMs;
+        int displayOffSec;
+
+        void CheckIdle(long now)
+        {
+            if (now < nextIdleCheckMs) return;
+            nextIdleCheckMs = now + 1000;
+            if (now >= nextPowerReadMs) { displayOffSec = Native.DisplayOffAfterSec(); nextPowerReadMs = now + 60000; }
+            long idle = Native.IdleMs();
+            if (idle < 0) return;
+            long limit = displayOffSec >= 60 ? (displayOffSec - IdlePauseLeadSec) * 1000L : displayOffSec * 500L;
+            if (idlePaused)
+            {
+                if (!paused) { idlePaused = false; return; }                   // 被别的路子接着放了
+                if (displayOffSec > 0 && idle >= limit) return;                  // 还是没人
+                idlePaused = false;
+                Log.W(displayOffSec > 0 ? "有人操作了，自动接着放循环背景" : "关显示器改成了「从不」，自动接着放循环背景");
+                SetPaused(false);
+                return;
+            }
+            if (displayOffSec <= 0 || idle < limit || paused || phase != Phase.Revealed || !introGone || waitFrame) return;
+            // 正在重建 / 接缝时旧播放器还在放、暂停管不到它，等弄完下一秒再说。等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后
+            if (retiring != null || swapFrom != null) return;
+            Log.W("已 " + (idle / 1000) + " 秒没人操作（系统 " + displayOffSec + " 秒不操作关显示器），自动暂停循环背景，不挡熄屏");
+            SetPaused(true);
+            idlePaused = paused;
+        }
+
         // ── 暂停循环背景：画面停在当前这一帧，背景照样盖着；再点继续 ──
         // 画面被遮挡足够部分时也暂停
         bool paused;
-        public bool Paused { get { return paused; } }
+        public bool Paused { get { return paused && !idlePaused; } }
         public void SetPaused(bool p)
         {
+            if (idlePaused) { idlePaused = false; if (p == paused) return; } // 自动暂停时用户在菜单里点了「暂停」：转成用户自己的暂停，回来也不自动接着放
             // 默认为不接管，在接管逻辑中会手动将这个设为true来保证自己的操控权
             if (phase != Phase.Revealed) return;
             resumeOnUncover = false;
@@ -1569,6 +1707,7 @@ namespace AntigravityBootAnimation
     {
         readonly App app;
         CheckBox introBox, loopBox;
+        ComboBox gpuBox;
         Slider alphaSlider, volSlider;
         TextBlock alphaVal, volVal;
         bool loading;
@@ -1599,6 +1738,15 @@ namespace AntigravityBootAnimation
             row.Children.Add(Btn("开启循环背景", delegate { app.PreviewLoop(); }));
             row.Children.Add(Btn("关掉", delegate { app.StopShow(); }));
             sp.Children.Add(row);
+            if (GpuPref.HasChoice())
+            {
+                sp.Children.Add(Header("渲染显卡"));
+                gpuBox = new ComboBox { Margin = new Thickness(0, 8, 0, 2), Width = 200, HorizontalAlignment = HorizontalAlignment.Left };
+                foreach (var n in GpuPref.Names) gpuBox.Items.Add(n);
+                gpuBox.SelectionChanged += delegate { if (!loading && gpuBox.SelectedIndex >= 0) app.SetGpu(gpuBox.SelectedIndex); };
+                sp.Children.Add(gpuBox);
+                sp.Children.Add(new TextBlock { Text = "双显卡电脑上哪个更省电、更流畅因机器而异，换完会自动重启小程序", Foreground = Brushes.Gray, FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 6) });
+            }
             var row2 = new WrapPanel { Margin = new Thickness(0, 14, 0, 0) };
             row2.Children.Add(Btn("打开设置文件…", delegate { app.OpenConfig(); }));
             row2.Children.Add(Btn("卸载…", delegate { app.Uninstall(); }));
@@ -1634,6 +1782,7 @@ namespace AntigravityBootAnimation
             var c = app.Config;
             introBox.IsChecked = c.PlayIntro; loopBox.IsChecked = c.LoopBackground;
             alphaSlider.Value = c.ResidualAlpha; volSlider.Value = c.IntroVolume;
+            if (gpuBox != null) gpuBox.SelectedIndex = GpuPref.Current();
             alphaVal.Text = Math.Round(c.ResidualAlpha * 100) + "%"; volVal.Text = Math.Round(c.IntroVolume * 100) + "%";
             loading = false;
         }
@@ -1657,7 +1806,7 @@ namespace AntigravityBootAnimation
         public Config Config;
         Show show;
         WF.NotifyIcon tray;
-        WF.ToolStripMenuItem introItem, loopItem, loopNowItem, pauseItem;
+        WF.ToolStripMenuItem introItem, loopItem, loopNowItem, pauseItem, gpuItem;
         WF.ToolStripLabel alphaLabel, volLabel;
         WF.TrackBar alphaBar, volBar;
         SettingsWindow settings;
@@ -1715,6 +1864,7 @@ namespace AntigravityBootAnimation
             // 开机时 Antigravity 已经开着：不补播
             var t0 = Finder.Find();
             if (t0.Valid && !testMode) seenPids.Add(t0.Pid);
+            if (t0.Valid && !testMode && Has("--resume-loop")) Start(t0, false); // 切换显卡重启前正在放：接着放循环背景
 
             watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
             watch.Tick += delegate { Watch(); };
@@ -1819,6 +1969,27 @@ namespace AntigravityBootAnimation
             Quit();
         }
 
+        /// 换渲染显卡：显卡是程序启动时定下的，所以写好设置后重启小程序。正在放的循环背景重启后接着放
+        public void SetGpu(int pref)
+        {
+            if (pref == GpuPref.Current()) return;
+            var r = MessageBox.Show("改成「" + GpuPref.Name(pref) + "」需要重启这个小程序（一两秒），正在放的循环背景会接着放。\n\n"
+                + "哪个更省电、更流畅因电脑而异：换完可以在任务管理器里看看 CPU 占用，不合适再换回来。",
+                "切换渲染显卡", MessageBoxButton.OKCancel, MessageBoxImage.Question);
+            if (r != MessageBoxResult.OK) { if (settings != null) settings.Refresh(); return; }
+            if (!GpuPref.Set(pref)) { MessageBox.Show("没改成，详情见日志。", "切换渲染显卡"); return; }
+            bool resume = show != null && show.Playing;
+            string a = "--restart-after " + Process.GetCurrentProcess().Id + (resume ? " --resume-loop" : "") + (settings != null && settings.IsVisible ? " --settings" : "");
+            try
+            {
+                Process.Start(new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, a) { UseShellExecute = false });
+            }
+            catch (Exception ex) { Log.W("重启失败：" + ex.Message); MessageBox.Show("设置已保存，下次启动生效。", "切换渲染显卡"); return; }
+            Log.W("为切换渲染显卡重启 " + a);
+            if (show != null) show.Teardown();
+            Quit();
+        }
+
         void Quit()
         {
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
@@ -1890,6 +2061,21 @@ namespace AntigravityBootAnimation
             pauseItem.Click += delegate { if (show != null) show.SetPaused(!show.Paused); };
             m.Items.Add(pauseItem);
             m.Items.Add(new WF.ToolStripSeparator());
+            if (GpuPref.HasChoice())
+            {
+                gpuItem = new WF.ToolStripMenuItem("渲染显卡");
+                for (int i = 0; i < GpuPref.Names.Length; i++)
+                {
+                    int pref = i;
+                    gpuItem.DropDownItems.Add(new WF.ToolStripMenuItem(GpuPref.Names[i], null, delegate { SetGpu(pref); }));
+                }
+                gpuItem.DropDownOpening += delegate
+                {
+                    int cur = GpuPref.Current();
+                    for (int i = 0; i < gpuItem.DropDownItems.Count; i++) ((WF.ToolStripMenuItem)gpuItem.DropDownItems[i]).Checked = i == cur;
+                };
+                m.Items.Add(gpuItem);
+            }
             m.Items.Add("设置窗口…", null, delegate { OpenSettings(); });
             m.Items.Add("打开设置文件…", null, delegate { OpenConfig(); });
             m.Items.Add("卸载 Gemini 开机动画…", null, delegate { Uninstall(); });
@@ -2033,6 +2219,14 @@ namespace AntigravityBootAnimation
             bool test = Array.IndexOf(args, "--target-title") >= 0 || Array.IndexOf(args, "--render-subtitle") >= 0 || Array.IndexOf(args, "--bench") >= 0;
             Mutex mutex = null;
             EventWaitHandle showEvent = null;
+            int ri = Array.IndexOf(args, "--restart-after");
+            if (ri >= 0 && ri + 1 < args.Length)
+            {
+                // 切换渲染显卡后的重启：等旧的那个完全退出（单实例锁放掉）再往下走
+                int oldPid;
+                if (int.TryParse(args[ri + 1], out oldPid))
+                    try { using (var old = Process.GetProcessById(oldPid)) old.WaitForExit(8000); } catch { }
+            }
             if (!test)
             {
                 bool created;
