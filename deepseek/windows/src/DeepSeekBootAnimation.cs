@@ -284,6 +284,42 @@ namespace DeepSeekBootAnimation
         public const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOZORDER = 4, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40, SWP_NOOWNERZORDER = 0x200;
         public const uint LWA_ALPHA = 2, GW_OWNER = 4, GW_HWNDPREV = 3;
         public const long WS_EX_TOPMOST = 0x8;
+        [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO li);
+        [StructLayout(LayoutKind.Sequential)] struct SYSTEM_POWER_STATUS { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
+        [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);
+        [DllImport("powrprof.dll")] static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr scheme);
+        [DllImport("powrprof.dll")] static extern uint PowerReadACValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint v);
+        [DllImport("powrprof.dll")] static extern uint PowerReadDCValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint v);
+        [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+        static readonly Guid GUID_VIDEO_SUBGROUP = new Guid("7516B95F-F776-4464-8C53-06167F40CC99");
+        static readonly Guid GUID_VIDEO_POWERDOWN_TIMEOUT = new Guid("3C0BC021-C8A8-4E07-A973-6B14CBCB2B7E");
+
+        /// 用户多久没碰键盘鼠标了，毫秒
+        public static long IdleMs()
+        {
+            var li = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+            if (!GetLastInputInfo(ref li)) return 0;
+            return unchecked((uint)Environment.TickCount - li.dwTime);
+        }
+
+        /// 当前电源计划里「多久不操作就关显示器」（插电 / 用电池分开），秒；设成「从不」或读不到返回 0
+        public static int DisplayOffAfterSec()
+        {
+            IntPtr scheme = IntPtr.Zero;
+            try
+            {
+                if (PowerGetActiveScheme(IntPtr.Zero, out scheme) != 0) return 0;
+                Guid sub = GUID_VIDEO_SUBGROUP, set = GUID_VIDEO_POWERDOWN_TIMEOUT; uint v;
+                SYSTEM_POWER_STATUS ps;
+                bool battery = GetSystemPowerStatus(out ps) && ps.ACLineStatus == 0;
+                uint r = battery ? PowerReadDCValueIndex(IntPtr.Zero, scheme, ref sub, ref set, out v)
+                                 : PowerReadACValueIndex(IntPtr.Zero, scheme, ref sub, ref set, out v);
+                return r == 0 && v > 0 ? (int)Math.Min(v, 86400u) : 0;
+            }
+            catch { return 0; }
+            finally { if (scheme != IntPtr.Zero) LocalFree(scheme); }
+        }
 
         public static long GetLong(IntPtr h, int i) { return IntPtr.Size == 8 ? GetWindowLongPtr64(h, i).ToInt64() : GetWindowLong32(h, i); }
         public static void SetLong(IntPtr h, int i, long v)
@@ -1126,6 +1162,7 @@ namespace DeepSeekBootAnimation
             long now = clock.ElapsedMilliseconds;
             CheckRetire(now);
             DevHooks(now);
+            CheckIdle(now);
             if (pendingAt > 0 && now >= pendingAt && !hidden && !paused && phase == Phase.Revealed && introGone) // 暂停时先不重建，继续播放后再补
             {
                 pendingAt = RebuildLoops(pendingWhy) ? 0 : now + 1000; // 被退避挡住就过一秒再问
@@ -1426,11 +1463,44 @@ namespace DeepSeekBootAnimation
         public bool InIntro { get { return phase == Phase.Intro; } }
         public bool CanPause { get { return phase == Phase.Revealed; } }
 
+        // ── #7：没人用电脑时暂停循环背景，不挡显示器熄屏 ──
+        // WPF 的视频播放器（底层是 Windows Media Player）放视频时会一直告诉系统「有人在看视频」，显示器到点也不熄。
+        // 循环背景只是装饰：没人操作够久就自动暂停（画面停在当前帧），播放器不放了系统才按电源设置熄屏；一碰键盘鼠标马上接着放。
+        // 用户自己点的暂停不受影响，回来也不会被自动接着放
+        public static double IdlePauseFraction = 0.5;   // 没人操作到「关显示器时间」的这个比例就暂停（至少 30 秒）
+        bool idlePaused;
+        long nextIdleCheckMs, nextPowerReadMs;
+        int displayOffSec;
+
+        void CheckIdle(long now)
+        {
+            if (now < nextIdleCheckMs) return;
+            nextIdleCheckMs = now + 1000;
+            if (now >= nextPowerReadMs) { displayOffSec = Native.DisplayOffAfterSec(); nextPowerReadMs = now + 60000; }
+            long idle = Native.IdleMs();
+            long limit = Math.Max(30000L, (long)(displayOffSec * 1000.0 * IdlePauseFraction));
+            if (idlePaused)
+            {
+                if (!paused) { idlePaused = false; return; }                   // 被别的路子接着放了
+                if (displayOffSec > 0 && idle >= limit) return;                  // 还是没人
+                idlePaused = false;
+                Log.W("有人操作了，自动接着放循环背景");
+                SetPaused(false);
+                return;
+            }
+            if (displayOffSec <= 0 || idle < limit || paused || phase != Phase.Revealed || !introGone) return;
+            if (retiring != null || swapFrom != null || pendingAt > 0) return;  // 正在重建 / 接缝，等它弄完下一秒再说
+            Log.W("已 " + (idle / 1000) + " 秒没人操作（系统 " + displayOffSec + " 秒不操作关显示器），自动暂停循环背景，不挡熄屏");
+            SetPaused(true);
+            idlePaused = paused;
+        }
+
         // ── 暂停循环背景：画面停在当前这一帧，背景照样盖着；再点继续 ──
         bool paused;
-        public bool Paused { get { return paused; } }
+        public bool Paused { get { return paused && !idlePaused; } }
         public void SetPaused(bool p)
         {
+            if (idlePaused) { idlePaused = false; if (p == paused) return; } // 自动暂停时用户在菜单里点了「暂停」：转成用户自己的暂停，回来也不自动接着放
             if (phase != Phase.Revealed || p == paused) return;
             if (p)
             {
