@@ -958,8 +958,9 @@ namespace AntigravityBootAnimation
         {
             if (!stillLeaving || still == null) return;
             if (activeLoop == null) return;
-            // 走过 1 秒（循环片本身不到 2 秒的话走过一半）才撤
+            // 走过 1 秒（循环片本身不到 2 秒的话走过一半）才撤；这期间被「暂停」了，画面出来了就撤（暂停时进度不会再走）
             double need = activeLoop.NaturalDuration.HasTimeSpan ? Math.Min(1.0, activeLoop.NaturalDuration.TimeSpan.TotalSeconds / 2) : 1.0;
+            if (paused) need = 0.1;
             if (activeLoop.Position.TotalSeconds < need) return;
             stillLeaving = false;
             var s = still; still = null; stillGone = s;

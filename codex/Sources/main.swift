@@ -788,8 +788,8 @@ final class Show {
             observeEnd(of: it)
             player.replaceCurrentItem(with: it)
             player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
-        } else if player.currentTime() < timeline.loopStart {
-            // 播放器没来得及停、还停在开屏尾巴上（暂停在半路时开了又关）：直接跳到循环开头，不再续放开屏
+        } else {
+            // 播放器没来得及停（淡入那半秒里又关掉）：可能还停在开屏尾巴上，也可能刚好放到头没跳回去，统一跳到循环开头（静态图盖着看不见）
             player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         // 还在淡入、播放器没来得及停的话它本来就在走；不管哪种，都等下面确认出画面再撤图
