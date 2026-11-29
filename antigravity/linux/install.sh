@@ -119,13 +119,13 @@ if [ -n "$FONT_SRC" ]; then
 fi
 
 # 生成四芒星应用图标
-PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -c "
+PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" -c '
 import sys
-sys.path.insert(0, '$INSTALL_DIR/src')
 from pathlib import Path
+sys.path.insert(0, sys.argv[1])
 from icon import write_png
-write_png(Path('$ICON_FILE'), 128)
-"
+write_png(Path(sys.argv[2]), 128)
+' "$INSTALL_DIR/src" "$ICON_FILE"
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t "$XDG_DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
 fi
@@ -140,6 +140,19 @@ PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" "$INSTALL_DIR/src/media.py" \
 
 ln -sf "$INSTALL_DIR/antigravity-boot-animation" "$BIN_DIR/antigravity-boot-animation"
 
+EXEC_QUOTED=$("$PY_BIN" -c '
+import sys
+p = sys.argv[1].replace("%", "%%")
+escaped = []
+for ch in p:
+    if ch in ("\\", "\"", "$", "`"):
+        escaped.append("\\" + ch)
+    else:
+        escaped.append(ch)
+quoted = "\"" + "".join(escaped) + "\""
+print(quoted.replace("\\", "\\\\"))
+' "$INSTALL_DIR/antigravity-boot-animation")
+
 cat > "$APP_DIR/antigravity-boot-animation.desktop" <<EOF
 [Desktop Entry]
 Type=Application
@@ -147,7 +160,7 @@ Version=1.0
 Name=Gemini 开机动画
 GenericName=Antigravity Boot Animation
 Comment=为 Antigravity IDE 添加 Gemini 开屏与半透明循环背景
-Exec=$INSTALL_DIR/antigravity-boot-animation --settings
+Exec=$EXEC_QUOTED --settings
 Icon=antigravity-boot-animation
 Terminal=false
 Categories=Utility;
@@ -160,7 +173,7 @@ Type=Application
 Version=1.0
 Name=Gemini 开机动画（后台守护）
 Comment=监听 Antigravity 启动并播放开机动画
-Exec=$INSTALL_DIR/antigravity-boot-animation
+Exec=$EXEC_QUOTED
 Icon=antigravity-boot-animation
 Terminal=false
 Categories=Utility;
@@ -176,49 +189,127 @@ find_system_tool() {
     return 1
 }
 
+has_gnome_shell_schema() {
+    [ -n "${GSETTINGS_BIN:-}" ] || return 1
+    env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'
+}
+
+update_gsettings_ext_list() {
+    local key="$1"
+    local op="$2"
+    local uuid="$3"
+    local cur=""
+    local rc=0
+    cur=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" get org.gnome.shell "$key" 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "错误：读取 org.gnome.shell $key 失败，跳过写入以防清空现有扩展：$cur" >&2
+        return 1
+    fi
+    local py_out=""
+    local py_rc=0
+    py_out=$("$PY_BIN" -c '
+import ast, sys
+raw = sys.argv[1].strip()
+op = sys.argv[2]
+uuid = sys.argv[3]
+if raw.startswith("@as "):
+    raw = raw[4:].strip()
+try:
+    parsed = ast.literal_eval(raw)
+except Exception as exc:
+    print(f"解析失败 ({raw!r}): {exc}", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+    print(f"格式不是字符串列表 ({raw!r})", file=sys.stderr)
+    sys.exit(1)
+items = list(parsed)
+changed = False
+if op == "add":
+    if uuid not in items:
+        items.append(uuid)
+        changed = True
+elif op == "remove":
+    filtered = [x for x in items if x != uuid]
+    if len(filtered) != len(items):
+        items = filtered
+        changed = True
+else:
+    sys.exit(2)
+if not changed:
+    sys.exit(0)
+print("@as []" if not items else "[" + ", ".join(repr(x) for x in items) + "]")
+' "$cur" "$op" "$uuid") || py_rc=$?
+    if [ "$py_rc" -ne 0 ]; then
+        echo "错误：解析 org.gnome.shell $key 失败，跳过写入以防清空现有扩展。" >&2
+        return 1
+    fi
+    if [ -n "$py_out" ]; then
+        if ! env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" set org.gnome.shell "$key" "$py_out" >/dev/null 2>&1; then
+            echo "错误：写入 org.gnome.shell $key 失败。" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
 GNOME_NEEDS_RELOGIN=0
 DE_LOWER=$(printf '%s' "${XDG_CURRENT_DESKTOP:-${DESKTOP_SESSION:-}}" | tr '[:upper:]' '[:lower:]')
 if [[ "$DE_LOWER" == *gnome* || "$DE_LOWER" == *ubuntu* ]] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
     EXT_UUID="antigravity-boot-animation@wynneceles.github.io"
     EXT_DEST="$XDG_DATA_HOME/gnome-shell/extensions/$EXT_UUID"
-    mkdir -p "$EXT_DEST"
-    cp -f "$SCRIPT_DIR/gnome-extension/$EXT_UUID/"* "$EXT_DEST/"
+    STATE_DIR="$XDG_STATE_HOME/antigravity-boot-animation"
+    EXT_STATE_FILE="$STATE_DIR/gnome-ext-state.json"
+    EXT_WAS_INSTALLED=0
+    [ -d "$EXT_DEST" ] && EXT_WAS_INSTALLED=1
 
     GNOME_EXT_BIN=$(find_system_tool gnome-extensions || true)
     GSETTINGS_BIN=$(find_system_tool gsettings || true)
-    if [ -n "$GNOME_EXT_BIN" ] && env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GNOME_EXT_BIN" enable "$EXT_UUID" >/dev/null 2>&1; then
-        :
-    elif [ -n "$GSETTINGS_BIN" ]; then
-        CUR_EXTS=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" get org.gnome.shell enabled-extensions 2>/dev/null || echo "@as []")
-        NEW_EXTS=$("$PY_BIN" -c "
-import ast, sys
-raw = sys.argv[1].strip()
-if raw.startswith('@as '):
-    raw = raw[4:]
-try:
-    items = list(ast.literal_eval(raw))
-except Exception:
-    items = []
-uuid = sys.argv[2]
-if uuid not in items:
-    items.append(uuid)
-print('[' + ', '.join(repr(x) for x in items) + ']')
-" "$CUR_EXTS" "$EXT_UUID")
-        env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" set org.gnome.shell enabled-extensions "$NEW_EXTS" >/dev/null 2>&1 || true
 
-        CUR_DIS=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" get org.gnome.shell disabled-extensions 2>/dev/null || echo "@as []")
-        NEW_DIS=$("$PY_BIN" -c "
-import ast, sys
-raw = sys.argv[1].strip()
-if raw.startswith('@as '):
-    raw = raw[4:]
+    mkdir -p "$STATE_DIR"
+    if has_gnome_shell_schema && [ ! -f "$EXT_STATE_FILE" ] && [ "$EXT_WAS_INSTALLED" -eq 0 ]; then
+        EN_RC=0
+        DIS_RC=0
+        CUR_EN=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" get org.gnome.shell enabled-extensions 2>&1) || EN_RC=$?
+        CUR_DIS=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" get org.gnome.shell disabled-extensions 2>&1) || DIS_RC=$?
+        if [ "$EN_RC" -eq 0 ] && [ "$DIS_RC" -eq 0 ]; then
+            if ! "$PY_BIN" -c '
+import ast, json, sys
+def parse_list(raw):
+    s = raw.strip()
+    if s.startswith("@as "):
+        s = s[4:].strip()
+    val = ast.literal_eval(s)
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise ValueError(f"not a string list: {raw!r}")
+    return val
 try:
-    items = [x for x in ast.literal_eval(raw) if x != sys.argv[2]]
-except Exception:
-    items = []
-print('@as []' if not items else '[' + ', '.join(repr(x) for x in items) + ']')
-" "$CUR_DIS" "$EXT_UUID")
-        env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" set org.gnome.shell disabled-extensions "$NEW_DIS" >/dev/null 2>&1 || true
+    en = parse_list(sys.argv[1])
+    dis = parse_list(sys.argv[2])
+except Exception as exc:
+    print(f"警告：读取安装前扩展状态解析失败，跳过保存状态：{exc}", file=sys.stderr)
+    sys.exit(1)
+uuid = sys.argv[3]
+out_path = sys.argv[4]
+data = {"uuid": uuid, "in_enabled": uuid in en, "in_disabled": uuid in dis}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+' "$CUR_EN" "$CUR_DIS" "$EXT_UUID" "$EXT_STATE_FILE"; then
+                true
+            fi
+        else
+            echo "警告：读取安装前 GNOME 扩展列表失败，跳过保存启停状态。" >&2
+        fi
+    fi
+
+    mkdir -p "$EXT_DEST"
+    cp -f "$SCRIPT_DIR/gnome-extension/$EXT_UUID/"* "$EXT_DEST/"
+
+    if [ -n "$GNOME_EXT_BIN" ]; then
+        env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GNOME_EXT_BIN" enable "$EXT_UUID" >/dev/null 2>&1 || true
+    fi
+    if has_gnome_shell_schema; then
+        update_gsettings_ext_list enabled-extensions add "$EXT_UUID" || true
+        update_gsettings_ext_list disabled-extensions remove "$EXT_UUID" || true
     fi
 
     GNOME_HELPER_UP=0
