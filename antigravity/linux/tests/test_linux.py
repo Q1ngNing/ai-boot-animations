@@ -194,11 +194,13 @@ class ShellScriptTests(unittest.TestCase):
         self.assertIn("Meta.MaximizeFlags", ext_js)
         self.assertIn("unmaximizeWindow", ext_js)
         self.assertIn("overlayActor.show()", ext_js)
+        self.assertIn("_isAuthorizedCallerPid", ext_js)
+        self.assertIn("get_previous_sibling", ext_js)
         # _findTargetInfo must validate _isAntigravityWindow before applying titleHint
         find_block = ext_js.split("_findTargetInfo(pid, titleHint) {", 1)[1].split("_attachTargetWindow(", 1)[0]
         self.assertLess(find_block.index("this._isAntigravityWindow(win)"), find_block.index("titleHint"))
         # GetTarget must be read-only
-        get_target_block = ext_js.split("GetTarget(pid, titleHint) {", 1)[1].split("AttachOverlayAsync(", 1)[0]
+        get_target_block = ext_js.split("GetTarget(pid, titleHint) {", 1)[1].split("_isAuthorizedCallerPid(", 1)[0]
         self.assertNotIn("_attachTargetWindow", get_target_block)
 
     def test_kwin_tracker_js_behavior(self) -> None:
@@ -655,6 +657,81 @@ class MainArgsAndTrayLifecycleTests(unittest.TestCase):
                 self.assertIn("已卸载", recorded["notify"][0])
                 self.assertFalse(recorded["notify"][2])
                 self.assertTrue(recorded["quit"])
+
+                # Failure path must report "卸载未完成"
+                recorded.clear()
+                ctrl._on_uninstall_finished(False, "恢复 GNOME 扩展状态失败")
+                self.assertIn("卸载未完成", recorded["notify"][0])
+                self.assertTrue(recorded["notify"][2])
+            finally:
+                if old_cfg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_cfg
+                if old_state is None:
+                    os.environ.pop("XDG_STATE_HOME", None)
+                else:
+                    os.environ["XDG_STATE_HOME"] = old_state
+
+    def test_confirm_uninstall_defaults_cancel_and_notification_app_name(self) -> None:
+        import main as agba_main
+
+        src = (Path(__file__).resolve().parent.parent / "src" / "main.py").read_text(encoding="utf-8")
+        self.assertNotIn('"Gemini 开机动画"', src)
+        self.assertIn('"uninstall": self.confirm_uninstall', src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg = os.environ.get("XDG_CONFIG_HOME")
+            old_state = os.environ.get("XDG_STATE_HOME")
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            os.environ["XDG_STATE_HOME"] = tmp
+            try:
+                ctrl = agba_main.Controller(agba_main.parse_args(["--no-tray"]))
+                created: list[dict] = []
+
+                class FakeAlertDialog:
+                    def __init__(self) -> None:
+                        self.state: dict = {"dlg": self}
+                        created.append(self.state)
+
+                    def set_message(self, m: str) -> None:
+                        self.state["message"] = m
+
+                    def set_detail(self, d: str) -> None:
+                        self.state["detail"] = d
+
+                    def set_buttons(self, b: list[str]) -> None:
+                        self.state["buttons"] = b
+
+                    def set_cancel_button(self, i: int) -> None:
+                        self.state["cancel"] = i
+
+                    def set_default_button(self, i: int) -> None:
+                        self.state["default"] = i
+
+                    def choose(self, parent, _cancellable, cb) -> None:
+                        self.state["parent"] = parent
+                        self.state["cb"] = cb
+
+                    def choose_finish(self, res) -> int:
+                        return int(res)
+
+                with (
+                    mock.patch.object(agba_main.Gtk, "AlertDialog", FakeAlertDialog),
+                    mock.patch.object(ctrl, "uninstall") as uninst,
+                ):
+                    ctrl.confirm_uninstall()
+                    self.assertEqual(len(created), 1)
+                    self.assertEqual(created[0]["buttons"], ["取消", "卸载"])
+                    self.assertEqual(created[0]["cancel"], 0)
+                    self.assertEqual(created[0]["default"], 0)
+                    # Cancel (0) must NOT uninstall
+                    created[0]["cb"](created[0]["dlg"], 0)
+                    uninst.assert_not_called()
+                    # Confirm (1) must call uninstall
+                    ctrl.confirm_uninstall()
+                    created[1]["cb"](created[1]["dlg"], 1)
+                    uninst.assert_called_once()
             finally:
                 if old_cfg is None:
                     os.environ.pop("XDG_CONFIG_HOME", None)
@@ -854,6 +931,73 @@ echo "AFTER_UNINSTALL_DIS=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND {gs
             self.assertFalse((xdg_cache / "antigravity-boot-animation").exists())
             self.assertFalse((xdg_state / "antigravity-boot-animation").exists())
 
+    def test_uninstall_preserves_state_and_fails_when_gnome_restore_fails(self) -> None:
+        linux_dir = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_bin = base / "bin"
+            fake_bin.mkdir()
+            fake_gs = fake_bin / "gsettings"
+            fake_gs.write_text(
+                "#!/bin/bash\n"
+                "if [ \"$1\" = \"list-schemas\" ]; then\n"
+                "  echo 'org.gnome.shell'\n"
+                "  exit 0\n"
+                "elif [ \"$1\" = \"get\" ]; then\n"
+                "  echo 'dconf unavailable' >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_gs.chmod(0o755)
+            for tool in ("bash", "env", "python3", "rm", "tr", "awk", "ps", "grep", "cat", "sed", "dirname", "mkdir"):
+                p = shutil.which(tool)
+                if p and not (fake_bin / tool).exists():
+                    (fake_bin / tool).symlink_to(p)
+
+            home_dir = base / "home"
+            xdg_data = home_dir / ".local" / "share"
+            xdg_cfg = home_dir / ".config"
+            xdg_cache = home_dir / ".cache"
+            xdg_state = home_dir / ".local" / "state"
+            ext_dir = xdg_data / "gnome-shell" / "extensions" / "antigravity-boot-animation@wynneceles.github.io"
+            state_dir = xdg_state / "antigravity-boot-animation"
+            ext_dir.mkdir(parents=True)
+            state_dir.mkdir(parents=True)
+            (ext_dir / "extension.js").write_text("// ext", encoding="utf-8")
+            state_file = state_dir / "gnome-ext-state.json"
+            state_file.write_text('{"in_enabled": true, "in_disabled": false}\n', encoding="utf-8")
+
+            env = os.environ.copy()
+            env["HOME"] = str(home_dir)
+            env["XDG_DATA_HOME"] = str(xdg_data)
+            env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+            env["XDG_CACHE_HOME"] = str(xdg_cache)
+            env["XDG_STATE_HOME"] = str(xdg_state)
+            env["AGBA_PYTHON"] = sys.executable
+            env["PATH"] = str(fake_bin)
+            patched_uninst = base / "uninstall_test.sh"
+            patched_uninst.write_text(
+                (linux_dir / "uninstall.sh").read_text(encoding="utf-8").replace(
+                    'for cand in "/usr/bin/$name" "/usr/local/bin/$name" "/bin/$name"',
+                    f'for cand in {json.dumps(str(fake_bin))}/"$name"',
+                ),
+                encoding="utf-8",
+            )
+            patched_uninst.chmod(0o755)
+
+            res = subprocess.run(
+                ["bash", str(patched_uninst), "--from-app", "--skip-pid", "999999"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            self.assertIn("卸载未完成", res.stderr)
+            self.assertTrue(state_file.is_file(), "gnome-ext-state.json must be preserved on restore failure")
+            self.assertTrue(ext_dir.is_dir(), "extension directory must be preserved on restore failure")
+
 
 class TrackerAndPowerTests(unittest.TestCase):
     def test_x11_error_handler_and_restack_no_crash(self) -> None:
@@ -970,6 +1114,88 @@ class TrackerAndPowerTests(unittest.TestCase):
                 else:
                     os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = old_sig
 
+    def test_hyprland_socket_fallback_and_cache_after_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_dir = Path(tmp) / "hypr" / "dead_sig"
+            sock_dir.mkdir(parents=True)
+            dead_sock = sock_dir / ".socket.sock"
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(str(dead_sock))
+            s.close()
+
+            old_rt = os.environ.get("XDG_RUNTIME_DIR")
+            old_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+            os.environ["XDG_RUNTIME_DIR"] = tmp
+            os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = "dead_sig"
+            try:
+                calls: list[list[str]] = []
+                fail_batch = {"fail": True}
+
+                def fake_check_output(args, **_kwargs):
+                    calls.append(list(args))
+                    if args[:2] == ["hyprctl", "version"]:
+                        return '{"tag":"v0.45.0"}'
+                    if args[:2] == ["hyprctl", "--batch"]:
+                        if fail_batch["fail"]:
+                            raise subprocess.CalledProcessError(1, args)
+                        return "ok"
+                    return "[]"
+
+                with mock.patch("window_tracker.subprocess.check_output", side_effect=fake_check_output):
+                    tracker = HyprlandTracker()
+                    tw = TargetWindow(window_id="0x1", pid=1234, x=10, y=20, width=800, height=600)
+                    tracker.sync_overlay(None, tw, True)
+                    self.assertIsNone(tracker._last_sync_state)
+                    fail_batch["fail"] = False
+                    tracker.sync_overlay(None, tw, True)
+                    self.assertIsNotNone(tracker._last_sync_state)
+                    batch_calls = [c for c in calls if c[:2] == ["hyprctl", "--batch"]]
+                    self.assertEqual(len(batch_calls), 2)
+                    tracker.sync_overlay(None, tw, True)
+                    batch_calls = [c for c in calls if c[:2] == ["hyprctl", "--batch"]]
+                    self.assertEqual(len(batch_calls), 2)
+            finally:
+                if old_rt is None:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = old_rt
+                if old_sig is None:
+                    os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+                else:
+                    os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = old_sig
+
+    def test_gnome_tracker_reattaches_on_name_owner_changed(self) -> None:
+        import gi
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib
+
+        tracker = GnomeWaylandTracker.__new__(GnomeWaylandTracker)
+        tracker.proxy = mock.MagicMock()
+        tracker._bus = None
+        tracker._signal_hid = 0
+        tracker._owner_sub_id = 0
+        tracker._target_appeared_cb = None
+        tracker._reappeared_cb = None
+        tracker._attached_info = None
+        tracker._last_sync_state = None
+
+        tw = TargetWindow(window_id="1", pid=9999, x=0, y=0, width=800, height=600)
+        tracker.attach_overlay(None, tw, title_hint="demo")
+        self.assertEqual(tracker.proxy.call_sync.call_count, 1)
+        tracker.sync_overlay(None, tw, True, title_hint="demo")
+        tracker.sync_overlay(None, tw, True, title_hint="demo")
+        self.assertEqual(tracker.proxy.call.call_count, 1)
+
+        with mock.patch("window_tracker.GLib.idle_add", side_effect=lambda fn, *a: (fn(*a), 1)[1]):
+            tracker._on_name_owner_changed(None, None, None, None, None, GLib.Variant("(sss)", ("n", ":1.1", "")))
+            self.assertEqual(tracker.proxy.call_sync.call_count, 1)
+            tracker._on_name_owner_changed(None, None, None, None, None, GLib.Variant("(sss)", ("n", "", ":1.2")))
+            self.assertEqual(tracker.proxy.call_sync.call_count, 2)
+            reattached: list[bool] = []
+            tracker.subscribe_extension_reappeared(lambda: reattached.append(True))
+            tracker._on_name_owner_changed(None, None, None, None, None, GLib.Variant("(sss)", ("n", ":1.2", ":1.3")))
+            self.assertEqual(reattached, [True])
+
     def test_fallback_tracker_non_fullscreen(self) -> None:
         fb = FallbackTracker("no backend")
         self.assertFalse(fb.can_track_windows)
@@ -1058,11 +1284,13 @@ class TrackerAndPowerTests(unittest.TestCase):
                 results["playing_uncovered"] = show._loop_is_playing
                 results["interval_uncovered"] = show._follow_interval_ms
 
-                # Simulate minimized (None) -> hidden & paused
+                # Simulate minimized (None) -> hidden & paused, but compositor-managed window stays mapped
                 tracker.current = None
                 show._follow_tick()
                 results["visible_minimized"] = show._last_visible
+                results["window_still_mapped"] = show.window.get_visible()
                 results["playing_minimized"] = show._loop_is_playing
+                results["loop_has_atf"] = bool(show._loop_atf_hid)
                 show.teardown()
 
                 # FallbackTracker Show: click-through during intro, no skip button, reveal fades out
@@ -1092,7 +1320,9 @@ class TrackerAndPowerTests(unittest.TestCase):
             self.assertTrue(results["playing_uncovered"])
             self.assertEqual(results["interval_uncovered"], 200)
             self.assertFalse(results["visible_minimized"])
+            self.assertTrue(results["window_still_mapped"])
             self.assertFalse(results["playing_minimized"])
+            self.assertTrue(results["loop_has_atf"])
             self.assertTrue(results["fb_click_through"])
             self.assertFalse(results["fb_skip_visible"])
             self.assertEqual(results["fb_phase_after_reveal"], Phase.ENDING)

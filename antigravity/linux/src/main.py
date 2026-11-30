@@ -79,6 +79,7 @@ class Controller:
         self._prerolled_intro = None
         self._hold = None
         self._uninstalling = False
+        self._uninstall_confirm_open = False
         self._fallback_warned = False
 
         self.app = Gtk.Application(
@@ -86,6 +87,24 @@ class Controller:
             flags=Gio.ApplicationFlags.NON_UNIQUE,
         )
         self.app.connect("activate", self._on_activate)
+
+    def _notify_running_instance(self, method: str) -> bool:
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call_sync(
+                APP_BUS_ID,
+                CTRL_DBUS_PATH,
+                APP_BUS_ID,
+                method,
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            return True
+        except Exception:
+            return False
 
     def acquire_single_instance_or_notify(self) -> bool:
         Config.config_dir().mkdir(parents=True, exist_ok=True)
@@ -97,21 +116,8 @@ class Controller:
             return True
         except BlockingIOError:
             fh.close()
-            try:
-                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-                bus.call_sync(
-                    APP_BUS_ID,
-                    CTRL_DBUS_PATH,
-                    APP_BUS_ID,
-                    "ShowSettings",
-                    None,
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    1500,
-                    None,
-                )
-            except Exception as exc:
-                log(f"通知已运行实例打开设置窗口失败：{exc}")
+            if not self._notify_running_instance("ShowSettings"):
+                log("通知已运行实例打开设置窗口失败")
             return False
 
     def run(self) -> int:
@@ -159,7 +165,7 @@ class Controller:
                     "toggle_pause": self.toggle_pause,
                     "open_settings": self.open_settings,
                     "open_config": self.open_config,
-                    "uninstall": self.uninstall,
+                    "uninstall": self.confirm_uninstall,
                 }
             )
 
@@ -537,7 +543,7 @@ class Controller:
                 GLib.Variant(
                     "(susssasa{sv}i)",
                     (
-                        "Gemini 开机动画",
+                        "Antigravity 开机动画",
                         0,
                         "antigravity-boot-animation",
                         title,
@@ -558,7 +564,7 @@ class Controller:
         notify_bin = shutil.which("notify-send")
         if notify_bin:
             try:
-                cmd = [notify_bin, "-a", "Gemini 开机动画"]
+                cmd = [notify_bin, "-a", "Antigravity 开机动画"]
                 if urgent:
                     cmd += ["-u", "critical"]
                 cmd += [title, body]
@@ -585,6 +591,30 @@ class Controller:
                 on_close()
 
         dlg.choose(parent, None, _done)
+
+    def confirm_uninstall(self, parent: Gtk.Window | None = None) -> None:
+        if self._uninstalling or self._uninstall_confirm_open:
+            return
+        if parent is None and self.settings is not None and self.settings.window.is_visible():
+            parent = self.settings.window
+        self._uninstall_confirm_open = True
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("卸载 Antigravity 开机动画？")
+        dialog.set_detail("会删除这个小程序、开机自启、设置、缓存和日志。Antigravity 本身没有被改过，卸载后就是原装的样子。")
+        dialog.set_buttons(["取消", "卸载"])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+
+        def on_choice(dlg: Gtk.AlertDialog, res) -> None:
+            self._uninstall_confirm_open = False
+            try:
+                idx = dlg.choose_finish(res)
+                if idx == 1:
+                    self.uninstall()
+            except Exception:
+                pass
+
+        dialog.choose(parent, None, on_choice)
 
     def uninstall(self) -> None:
         if self._uninstalling:
@@ -652,11 +682,11 @@ class Controller:
             return False
 
         self._uninstalling = False
-        log(f"卸载失败：{detail}")
-        err_body = f"卸载脚本执行失败：{detail}"
-        notified = self._notify_desktop("Antigravity 开机动画卸载失败", err_body, urgent=True)
+        log(f"卸载未完成：{detail}")
+        err_body = f"卸载未完成：{detail}"
+        notified = self._notify_desktop("Antigravity 开机动画卸载未完成", err_body, urgent=True)
         if not notified or (self.settings is not None and self.settings.window.is_visible()):
-            self._show_alert("卸载失败", err_body)
+            self._show_alert("卸载未完成", err_body)
         self._schedule_watch_timer(_WATCH_ACTIVE_MS if self.watcher.active_pids else _WATCH_IDLE_MS)
         return False
 
@@ -735,6 +765,15 @@ def main(argv: list[str] | None = None) -> int:
 
     single_instance = not (args.preview or args.loop_only or args.play or args.target_title)
     ctrl = Controller(args)
+    can_delegate_preview = (
+        (args.preview or args.loop_only)
+        and not (args.play or args.target_title or args.test_skip is not None or args.exit_after is not None or args.intro or args.loop)
+    )
+    if can_delegate_preview:
+        method = "PreviewLoop" if args.loop_only else "PreviewIntro"
+        if ctrl._notify_running_instance(method):
+            log(f"已通知正在运行的实例执行 {method}")
+            return 0
     if single_instance and not ctrl.acquire_single_instance_or_notify():
         log("已经有一个在运行，通知它弹出设置窗口后退出")
         return 0

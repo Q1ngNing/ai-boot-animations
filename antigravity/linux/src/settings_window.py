@@ -238,19 +238,4 @@ class SettingsWindow:
         self.ctrl.update_config(lambda c: setattr(c, "intro_volume", pct / 100.0), source=self)
 
     def _confirm_uninstall(self) -> None:
-        dialog = Gtk.AlertDialog()
-        dialog.set_message("卸载 Antigravity 开机动画？")
-        dialog.set_detail("会删除这个小程序、开机自启、设置、缓存和日志。Antigravity 本身没有被改过，卸载后就是原装的样子。")
-        dialog.set_buttons(["取消", "卸载"])
-        dialog.set_cancel_button(0)
-        dialog.set_default_button(0)
-
-        def on_choice(dlg: Gtk.AlertDialog, res) -> None:
-            try:
-                idx = dlg.choose_finish(res)
-                if idx == 1:
-                    self.ctrl.uninstall()
-            except Exception:
-                pass
-
-        dialog.choose(self.window, None, on_choice)
+        self.ctrl.confirm_uninstall(parent=self.window)

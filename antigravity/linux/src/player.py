@@ -185,6 +185,7 @@ class Show:
         self._follow_interval_ms = 0
         self._attached = False
         self._surface_signals_connected = False
+        self._last_input_region_state: tuple[int, bool, int, int] | None = None
 
         self._follow_timer_id = 0
         self._pos_timer_id = 0
@@ -193,6 +194,7 @@ class Show:
         self._vol_timer_id = 0
         self._intro_bus_watch_id = 0
         self._loop_bus_watch_id = 0
+        self._loop_atf_hid = 0
 
         self._loop_uri = media.loop_path.resolve().as_uri()
         self._intro_uri = media.intro_path.resolve().as_uri()
@@ -200,7 +202,6 @@ class Show:
         self._current_volume = float(config.intro_volume) if with_intro else 0.0
         self._started_at = time.monotonic()
         self._first_frame_logged = False
-        self._loop_seg_armed = False
 
         # Build GTK4 transparent overlay window
         self.window = Gtk.Window(application=app)
@@ -318,6 +319,9 @@ class Show:
         self._pos_timer_id = GLib.timeout_add(33, self._poll_playback)
         self._follow_interval_ms = self._desired_follow_interval_ms()
         self._follow_timer_id = GLib.timeout_add(self._follow_interval_ms, self._follow_tick)
+        sub_reappear = getattr(self.tracker, "subscribe_extension_reappeared", None)
+        if callable(sub_reappear):
+            sub_reappear(self._on_tracker_reappeared)
 
     def _build_intro_bin(self) -> Gst.Element:
         pb = Gst.ElementFactory.make("playbin", "intro-playbin")
@@ -341,10 +345,22 @@ class Show:
         # Strip GST_PLAY_FLAG_AUDIO (0x2) so loop clips with an audio stream stay silent and synced.
         flags = pb.get_property("flags")
         pb.set_property("flags", int(flags) & ~2)
+        self._loop_atf_hid = pb.connect("about-to-finish", self._on_loop_about_to_finish)
         bus = pb.get_bus()
         bus.add_signal_watch()
         self._loop_bus_watch_id = bus.connect("message", self._on_loop_bus_message)
         return pb
+
+    def _on_loop_about_to_finish(self, playbin: Gst.Element) -> None:
+        if self.phase != Phase.DONE:
+            playbin.set_property("uri", self._loop_uri)
+
+    def _on_tracker_reappeared(self) -> None:
+        if self.phase == Phase.DONE or not self._attached:
+            return
+        log("GNOME 扩展重新上线，重新注册浮层")
+        self.tracker.attach_overlay(self.window, self.target, title_hint=self.title_hint)
+        self.tracker.sync_overlay(self.window, self.target, self._last_visible, title_hint=self.title_hint)
 
     def _on_first_frame(self, *_args) -> None:
         if not self._first_frame_logged:
@@ -367,7 +383,7 @@ class Show:
             self._surface_signals_connected = True
             surface.connect("notify::width", lambda *_: self._on_surface_resized())
             surface.connect("notify::height", lambda *_: self._on_surface_resized())
-        self._reapply_input_region()
+        self._reapply_input_region(force=True)
 
     def _on_surface_resized(self) -> None:
         surface = self.window.get_surface()
@@ -377,13 +393,17 @@ class Show:
             self.sub_view.set_viewport_size(w, h)
         self._reapply_input_region()
 
-    def _reapply_input_region(self) -> None:
+    def _reapply_input_region(self, force: bool = False) -> None:
         surface = self.window.get_surface()
         if surface is None:
             return
+        w = max(1, self.window.get_width() or self.target.width)
+        h = max(1, self.window.get_height() or self.target.height)
+        state = (id(surface), self._click_through, w, h)
+        if not force and state == self._last_input_region_state:
+            return
+        self._last_input_region_state = state
         try:
-            w = max(1, self.window.get_width() or self.target.width)
-            h = max(1, self.window.get_height() or self.target.height)
             _set_surface_input_region(surface, self._click_through, w, h)
         except Exception as exc:
             log(f"设置点击穿透区域失败：{exc}")
@@ -393,7 +413,7 @@ class Show:
         if self._click_through == enabled:
             return
         self._click_through = enabled
-        self._reapply_input_region()
+        self._reapply_input_region(force=True)
 
     def _apply_target_rect(self, t: TargetWindow) -> None:
         state = (t.x, t.y, t.width, t.height, t.maximized)
@@ -410,8 +430,6 @@ class Show:
                 self.video_frame.remove_css_class("maximized")
         if self._attached:
             self.tracker.sync_overlay(self.window, t, self._last_visible, title_hint=self.title_hint)
-        if self._click_through:
-            self._reapply_input_region()
 
     def _sync_loop_playback_state(self) -> None:
         if self.loop_bin is None:
@@ -472,10 +490,12 @@ class Show:
             target_pid=self.target.pid if self.target.pid > 0 and not self.title_hint else None,
             title_hint=self.title_hint,
         )
+        compositor_managed = bool(getattr(self.tracker, "compositor_manages_geometry", False))
         if found is None or not found.visible:
             if self._last_visible:
                 self._last_visible = False
-                self.window.set_visible(False)
+                if not compositor_managed:
+                    self.window.set_visible(False)
                 if self._attached:
                     self.tracker.sync_overlay(self.window, self.target, False, title_hint=self.title_hint)
             self._sync_loop_playback_state()
@@ -485,16 +505,17 @@ class Show:
         self._fully_covered = bool(found.fully_covered)
         hide_for_occlusion = (
             self._fully_covered
-            and not getattr(self.tracker, "compositor_manages_geometry", False)
+            and not compositor_managed
             and self.phase == Phase.REVEALED
         )
         want_window_visible = not hide_for_occlusion
         if self._last_visible != want_window_visible:
             self._last_visible = want_window_visible
-            self.window.set_visible(want_window_visible)
-            if want_window_visible:
-                self._reapply_input_region()
-            elif self._attached:
+            if not compositor_managed:
+                self.window.set_visible(want_window_visible)
+                if want_window_visible:
+                    self._reapply_input_region(force=True)
+            if not want_window_visible and self._attached:
                 self.tracker.sync_overlay(self.window, self.target, False, title_hint=self.title_hint)
         if want_window_visible:
             self._apply_target_rect(found)
@@ -512,35 +533,10 @@ class Show:
 
     def _on_loop_bus_message(self, _bus: Gst.Bus, msg: Gst.Message) -> None:
         mtype = msg.type
-        if mtype == Gst.MessageType.ASYNC_DONE and not self._loop_seg_armed and self.loop_bin is not None:
-            self._loop_seg_armed = True
-            self.loop_bin.seek(
-                1.0,
-                Gst.Format.TIME,
-                Gst.SeekFlags.FLUSH | Gst.SeekFlags.SEGMENT,
-                Gst.SeekType.SET,
-                0,
-                Gst.SeekType.NONE,
-                0,
-            )
-        elif mtype == Gst.MessageType.SEGMENT_DONE and self.loop_bin is not None and self.phase != Phase.DONE:
-            ok = self.loop_bin.seek(
-                1.0,
-                Gst.Format.TIME,
-                Gst.SeekFlags.SEGMENT,
-                Gst.SeekType.SET,
-                0,
-                Gst.SeekType.NONE,
-                0,
-            )
-            if not ok:
-                self.loop_bin.seek_simple(
-                    Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0
-                )
-        elif mtype == Gst.MessageType.EOS and self.loop_bin is not None and self.phase != Phase.DONE:
+        if mtype == Gst.MessageType.EOS and self.loop_bin is not None and self.phase != Phase.DONE:
             self.loop_bin.seek_simple(
                 Gst.Format.TIME,
-                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT | Gst.SeekFlags.SEGMENT,
+                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
                 0,
             )
         elif mtype == Gst.MessageType.ERROR:
@@ -807,7 +803,16 @@ class Show:
                 setattr(self, tid_attr, 0)
 
         self._dispose_intro_bin()
+        sub_reappear = getattr(self.tracker, "subscribe_extension_reappeared", None)
+        if callable(sub_reappear):
+            sub_reappear(None)
         if self.loop_bin is not None:
+            if self._loop_atf_hid:
+                try:
+                    self.loop_bin.disconnect(self._loop_atf_hid)
+                except Exception:
+                    pass
+                self._loop_atf_hid = 0
             bus = self.loop_bin.get_bus()
             if self._loop_bus_watch_id:
                 bus.disconnect(self._loop_bus_watch_id)

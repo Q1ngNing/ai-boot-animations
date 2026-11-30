@@ -540,12 +540,14 @@ export default class AntigravityBootHelperExtension extends Extension {
             if (keepAbove) {
                 if (!overlayWin.above)
                     overlayWin.make_above();
-                if (parent && info.actor?.get_parent?.() === parent)
+                if (parent && info.actor?.get_parent?.() === parent &&
+                    overlayActor.get_previous_sibling?.() !== info.actor)
                     parent.set_child_above_sibling(overlayActor, info.actor);
             } else {
                 if (overlayWin.above)
                     overlayWin.unmake_above();
-                if (parent && info.actor?.get_parent?.() === parent)
+                if (parent && info.actor?.get_parent?.() === parent &&
+                    overlayActor.get_previous_sibling?.() !== info.actor)
                     parent.set_child_above_sibling(overlayActor, info.actor);
             }
         } catch (_e) {
@@ -616,6 +618,24 @@ export default class AntigravityBootHelperExtension extends Extension {
         });
     }
 
+    _isAuthorizedCallerPid(pid) {
+        if (!pid || pid <= 0)
+            return false;
+        try {
+            const [ok, bytes] = GLib.file_get_contents(`/proc/${pid}/cmdline`);
+            if (!ok || !bytes || bytes.length === 0)
+                return false;
+            const cmdline = new TextDecoder('utf-8').decode(bytes).replace(/\0/g, ' ').toLowerCase();
+            return (
+                cmdline.includes('antigravity-boot-animation') ||
+                cmdline.includes('antigravity/linux/src/main.py') ||
+                cmdline.includes('antigravity/linux/tests/')
+            );
+        } catch (_e) {
+            return false;
+        }
+    }
+
     AttachOverlayAsync([overlayPid, overlayTitle, targetPid, titleHint], invocation) {
         this._resolveCallerPid(invocation, callerPid => {
             if (!this._dbusImpl) {
@@ -624,6 +644,10 @@ export default class AntigravityBootHelperExtension extends Extension {
             }
             if (callerPid <= 0) {
                 invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Cannot verify caller PID');
+                return;
+            }
+            if (!this._isAuthorizedCallerPid(callerPid)) {
+                invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Unauthorized caller process');
                 return;
             }
             if (overlayPid > 0 && overlayPid !== callerPid) {

@@ -169,21 +169,36 @@ GSETTINGS_BIN=$(find_system_tool gsettings || true)
 if [ -n "$GNOME_EXT_BIN" ]; then
     env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GNOME_EXT_BIN" disable "$EXT_UUID" >/dev/null 2>&1 || true
 fi
+GNOME_RESTORE_FAILED=0
 if has_gnome_shell_schema; then
     if [ -z "$PY_BIN" ]; then
         echo "错误：未找到 Python 3，跳过修改 org.gnome.shell 扩展配置以防清空现有扩展。" >&2
+        GNOME_RESTORE_FAILED=1
     else
         if [ "$RESTORE_ENABLED" -eq 1 ] && [ -d "/usr/share/gnome-shell/extensions/$EXT_UUID" ]; then
-            update_gsettings_ext_list enabled-extensions add "$EXT_UUID" || true
+            if ! update_gsettings_ext_list enabled-extensions add "$EXT_UUID"; then
+                GNOME_RESTORE_FAILED=1
+            fi
         else
-            update_gsettings_ext_list enabled-extensions remove "$EXT_UUID" || true
+            if ! update_gsettings_ext_list enabled-extensions remove "$EXT_UUID"; then
+                GNOME_RESTORE_FAILED=1
+            fi
         fi
         if [ "$RESTORE_DISABLED" -eq 1 ]; then
-            update_gsettings_ext_list disabled-extensions add "$EXT_UUID" || true
+            if ! update_gsettings_ext_list disabled-extensions add "$EXT_UUID"; then
+                GNOME_RESTORE_FAILED=1
+            fi
         else
-            update_gsettings_ext_list disabled-extensions remove "$EXT_UUID" || true
+            if ! update_gsettings_ext_list disabled-extensions remove "$EXT_UUID"; then
+                GNOME_RESTORE_FAILED=1
+            fi
         fi
     fi
+fi
+
+if [ "$GNOME_RESTORE_FAILED" -ne 0 ]; then
+    echo "卸载未完成：恢复 GNOME 扩展状态失败，已保留扩展目录与状态记录以便重试。" >&2
+    exit 1
 fi
 
 rm -f "$XDG_CONFIG_HOME/autostart/antigravity-boot-animation.desktop"

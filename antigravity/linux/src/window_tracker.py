@@ -10,6 +10,7 @@ import os
 import socket
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -629,10 +630,18 @@ class X11Tracker(BaseTracker):
                 target_xid = int(target.window_id)
             except (TypeError, ValueError):
                 target_xid = 0
-            if target_xid > 0 and self._restack_state.get(xid) != (False, target_xid):
-                self._send_restack_window(xid, target_xid, self._STACK_ABOVE)
-                self._restack_state[xid] = (False, target_xid)
-                sent = True
+            if target_xid > 0:
+                now = time.monotonic()
+                prev = self._restack_state.get(xid)
+                need_restack = prev is None or prev[0] != target_xid
+                if not need_restack and (now - prev[1]) >= 0.5:
+                    stack = self._get_prop_ulongs(self.root, "_NET_CLIENT_LIST_STACKING")
+                    if xid in stack and target_xid in stack and stack.index(xid) < stack.index(target_xid):
+                        need_restack = True
+                if need_restack:
+                    self._send_restack_window(xid, target_xid, self._STACK_ABOVE)
+                    self._restack_state[xid] = (target_xid, now)
+                    sent = True
         else:
             self._restack_state.pop(xid, None)
         if sent:
@@ -696,7 +705,22 @@ class GnomeWaylandTracker(BaseTracker):
             None,
         )
         self._signal_hid = 0
+        self._owner_sub_id = 0
         self._target_appeared_cb: Callable[[TargetWindow], None] | None = None
+        self._reappeared_cb: Callable[[], None] | None = None
+        self._attached_info: tuple[object, TargetWindow, str | None] | None = None
+        self._last_sync_state: tuple[int, str, bool] | None = None
+        self._bus = self.proxy.get_connection()
+        if self._bus is not None:
+            self._owner_sub_id = self._bus.signal_subscribe(
+                "org.freedesktop.DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                "/org/freedesktop/DBus",
+                GNOME_DBUS_NAME,
+                Gio.DBusSignalFlags.NONE,
+                self._on_name_owner_changed,
+            )
 
     @staticmethod
     def _parse_target_json(payload: str) -> TargetWindow | None:
@@ -722,6 +746,28 @@ class GnomeWaylandTracker(BaseTracker):
         self._target_appeared_cb = callback
         if not self._signal_hid:
             self._signal_hid = self.proxy.connect("g-signal", self._on_proxy_signal)
+
+    def subscribe_extension_reappeared(self, callback: Callable[[], None] | None) -> None:
+        self._reappeared_cb = callback
+
+    def _on_name_owner_changed(self, _conn, _sender, _path, _iface, _signal, params) -> None:
+        _name, _old_owner, new_owner = params.unpack()
+        self._last_sync_state = None
+        if not new_owner:
+            return
+        GLib.idle_add(self._handle_extension_reappeared)
+
+    def _handle_extension_reappeared(self) -> bool:
+        if self._reappeared_cb is not None:
+            try:
+                self._reappeared_cb()
+            except Exception as exc:
+                log(f"GNOME 扩展重启后重注册回调失败：{exc}")
+            return False
+        if self._attached_info is not None:
+            gtk_window, target, title_hint = self._attached_info
+            self.attach_overlay(gtk_window, target, title_hint=title_hint)
+        return False
 
     def _on_proxy_signal(self, _proxy, _sender, signal_name: str, params) -> None:
         if signal_name != "TargetAppeared" or self._target_appeared_cb is None:
@@ -752,6 +798,8 @@ class GnomeWaylandTracker(BaseTracker):
             return None
 
     def attach_overlay(self, gtk_window, target: TargetWindow, title_hint: str | None = None) -> None:
+        self._attached_info = (gtk_window, target, title_hint)
+        self._last_sync_state = None
         try:
             self.proxy.call_sync(
                 "AttachOverlay",
@@ -764,19 +812,26 @@ class GnomeWaylandTracker(BaseTracker):
             log(f"GNOME 扩展 AttachOverlay 失败：{exc}")
 
     def sync_overlay(self, gtk_window, target: TargetWindow, visible: bool, title_hint: str | None = None) -> None:
+        state = (int(target.pid or 0), title_hint or "", bool(visible))
+        if state == self._last_sync_state:
+            return
+        self._attached_info = (gtk_window, target, title_hint)
         try:
             self.proxy.call(
                 "SyncOverlay",
-                GLib.Variant("(sisb)", (OVERLAY_TITLE, int(target.pid or 0), title_hint or "", bool(visible))),
+                GLib.Variant("(sisb)", (OVERLAY_TITLE, state[0], state[1], state[2])),
                 Gio.DBusCallFlags.NONE,
                 500,
                 None,
                 None,
             )
+            self._last_sync_state = state
         except Exception:
             pass
 
     def detach_overlay(self, gtk_window) -> None:
+        self._attached_info = None
+        self._last_sync_state = None
         try:
             self.proxy.call_sync(
                 "DetachOverlay",
@@ -789,6 +844,12 @@ class GnomeWaylandTracker(BaseTracker):
             pass
 
     def close(self) -> None:
+        if self._owner_sub_id and self._bus is not None:
+            try:
+                self._bus.signal_unsubscribe(self._owner_sub_id)
+            except Exception:
+                pass
+            self._owner_sub_id = 0
         if self._signal_hid:
             try:
                 self.proxy.disconnect(self._signal_hid)
@@ -796,6 +857,9 @@ class GnomeWaylandTracker(BaseTracker):
                 pass
             self._signal_hid = 0
         self._target_appeared_cb = None
+        self._reappeared_cb = None
+        self._attached_info = None
+        self._last_sync_state = None
 
 
 # ───────────────────────────── KDE KWin Wayland Backend ─────────────────────────────
@@ -820,6 +884,24 @@ class KWinWaylandTracker(BaseTracker):
 
     def __init__(self) -> None:
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        try:
+            has_owner = self.bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                GLib.Variant("(s)", (KWIN_DBUS_NAME,)),
+                GLib.VariantType("(b)"),
+                Gio.DBusCallFlags.NONE,
+                500,
+                None,
+            ).unpack()[0]
+            if has_owner:
+                raise RuntimeError("已有实例正在使用 KWin 脚本桥接")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         self.node_info = Gio.DBusNodeInfo.new_for_xml(self._IFACE_XML)
         self._reg_id = self.bus.register_object(
             KWIN_DBUS_PATH,
@@ -956,17 +1038,20 @@ class HyprlandTracker(BaseTracker):
         sock_path = self._socket_path if (self._socket_path and self._socket_path.is_socket()) else self._find_socket_path()
         if sock_path is not None and socket_cmd is not None:
             self._socket_path = sock_path
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(timeout)
-                sock.connect(str(sock_path))
-                sock.sendall(socket_cmd.encode("utf-8"))
-                chunks: list[bytes] = []
-                while True:
-                    data = sock.recv(65536)
-                    if not data:
-                        break
-                    chunks.append(data)
-                return b"".join(chunks).decode("utf-8", "replace")
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(timeout)
+                    sock.connect(str(sock_path))
+                    sock.sendall(socket_cmd.encode("utf-8"))
+                    chunks: list[bytes] = []
+                    while True:
+                        data = sock.recv(65536)
+                        if not data:
+                            break
+                        chunks.append(data)
+                    return b"".join(chunks).decode("utf-8", "replace")
+            except OSError:
+                self._socket_path = None
         return subprocess.check_output(fallback_args, timeout=timeout, text=True)
 
     def _ipc_json(self, endpoint: str):
@@ -975,15 +1060,7 @@ class HyprlandTracker(BaseTracker):
 
     def _ipc_batch(self, commands: list[str]) -> None:
         batch_str = " ; ".join(commands)
-        sock_path = self._socket_path if (self._socket_path and self._socket_path.is_socket()) else self._find_socket_path()
-        if sock_path is not None:
-            self._ipc_raw(f"[[BATCH]]{batch_str}", fallback_args=["hyprctl", "--batch", batch_str])
-            return
-        subprocess.Popen(
-            ["hyprctl", "--batch", batch_str],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        self._ipc_raw(f"[[BATCH]]{batch_str}", fallback_args=["hyprctl", "--batch", batch_str])
 
     def find_target(self, target_pid: int | None = None, title_hint: str | None = None) -> TargetWindow | None:
         try:
@@ -1101,7 +1178,6 @@ class HyprlandTracker(BaseTracker):
         state = (target.window_id, target.x, target.y, target.width, target.height, ws_id)
         if state == self._last_sync_state:
             return
-        self._last_sync_state = state
         try:
             self._ipc_batch(
                 [
@@ -1110,6 +1186,7 @@ class HyprlandTracker(BaseTracker):
                     f"dispatch movewindowpixel exact {target.x} {target.y},title:^{OVERLAY_TITLE}$",
                 ]
             )
+            self._last_sync_state = state
         except Exception:
             pass
 
