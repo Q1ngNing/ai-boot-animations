@@ -591,14 +591,16 @@ final class Show {
             gen.requestedTimeToleranceAfter = CMTime(seconds: tolerance, preferredTimescale: 600)
             return try? gen.copyCGImage(at: t, actualTime: nil)
         }
+        // 开屏在时间线最前面，时间与 intro.mp4 一致；优先直接从开屏文件抓帧，
+        // 避免解析 1000 段 AVComposition 的额外开销以及个别关键帧前的 -11832 失败重试
+        if t < timeline.loopStart,
+           let intro = Bundle.main.url(forResource: "intro", withExtension: "mp4") {
+            let asset = AVURLAsset(url: intro)
+            if let img = grab(asset, tolerance: 0.05) ?? grab(asset, tolerance: 0.2) { return img }
+        }
         if let img = grab(timeline.asset, tolerance: 0.05) { return img }
-        // 拼好的时间线在个别关键帧前的几帧抓不出图（实测 Claude、GPT 开屏 8.2～8.33 秒），
-        // 没截图就会硬切，所以退回直接从开屏文件抓最近的一帧（开屏在时间线最前面，时间一致）
-        guard t < timeline.loopStart,
-              let intro = Bundle.main.url(forResource: "intro", withExtension: "mp4") else { return nil }
-        let img = grab(AVURLAsset(url: intro), tolerance: 0.2)
-        log(img == nil ? "跳过时没抓到当前帧，直接切换" : "跳过时改从开屏文件抓帧")
-        return img
+        log("跳过时没抓到当前帧，直接切换")
+        return nil
     }
 
     // 字幕：按播放时间算透明度，入场、出场按 subtitleFadeSeconds 渐显渐隐（默认 0.5 秒）
