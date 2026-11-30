@@ -507,13 +507,6 @@ final class Show {
         lastFrame = frame
     }
 
-    /// 切桌面期间浮层用普通层级：切桌面的滑动动画可能不带浮动层级的窗口（macOS 26 上切回来时滑动中看不到背景）。
-    /// 只改层级不重新排序，浮层不会被带到别的桌面；切完回到下面的正常判断，该升浮动层级再升
-    private func useNormalLevelForSpaceSwitch() {
-        guard overlay.level != .normal else { return }
-        for w in [overlay, subWin, skipWin] { w.level = .normal }
-    }
-
     /// 跟着 DeepSeek Harness 窗口移动/缩放，并保持正好压在它上面（不会盖到别的 App 的窗口）
     private func follow() -> TimeInterval {
         guard let t = findTargetWindow(pid: pid, overlayNumber: overlay.windowNumber) else {
@@ -521,7 +514,6 @@ final class Show {
             // 滑走的那一刻 isOnActiveSpace 可能还没更新，不能单靠它
             if overlay.isVisible && (spaceState != .none || !overlay.isOnActiveSpace) {
                 if spaceState != .away { spaceState = .away; log("DeepSeek Harness 在别的桌面，浮层留在它的桌面上") }
-                useNormalLevelForSpaceSwitch()
             } else {
                 if overlay.isVisible { overlay.orderOut(nil) }
                 sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
@@ -551,7 +543,6 @@ final class Show {
             && abs(t.cocoaFrame.width - lastFrame.width) < 1 && abs(t.cocoaFrame.height - lastFrame.height) < 1
             && movedWithDesktop {
             if spaceState != .sliding { spaceState = .sliding; log("切桌面：浮层跟着桌面一起平移，不藏也不动它") }
-            useNormalLevelForSpaceSwitch()
             return 0.1
         }
         let wasFollowingSpace = spaceState != .none
