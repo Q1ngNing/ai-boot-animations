@@ -1290,7 +1290,6 @@ class TrackerAndPowerTests(unittest.TestCase):
                 results["visible_minimized"] = show._last_visible
                 results["window_still_mapped"] = show.window.get_visible()
                 results["playing_minimized"] = show._loop_is_playing
-                results["loop_has_atf"] = bool(show._loop_atf_hid)
                 show.teardown()
 
                 # FallbackTracker Show: click-through during intro, no skip button, reveal fades out
@@ -1322,7 +1321,6 @@ class TrackerAndPowerTests(unittest.TestCase):
             self.assertFalse(results["visible_minimized"])
             self.assertTrue(results["window_still_mapped"])
             self.assertFalse(results["playing_minimized"])
-            self.assertTrue(results["loop_has_atf"])
             self.assertTrue(results["fb_click_through"])
             self.assertFalse(results["fb_skip_visible"])
             self.assertEqual(results["fb_phase_after_reveal"], Phase.ENDING)

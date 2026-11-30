@@ -194,7 +194,6 @@ class Show:
         self._vol_timer_id = 0
         self._intro_bus_watch_id = 0
         self._loop_bus_watch_id = 0
-        self._loop_atf_hid = 0
 
         self._loop_uri = media.loop_path.resolve().as_uri()
         self._intro_uri = media.intro_path.resolve().as_uri()
@@ -202,6 +201,7 @@ class Show:
         self._current_volume = float(config.intro_volume) if with_intro else 0.0
         self._started_at = time.monotonic()
         self._first_frame_logged = False
+        self._loop_seg_armed = False
 
         # Build GTK4 transparent overlay window
         self.window = Gtk.Window(application=app)
@@ -345,15 +345,10 @@ class Show:
         # Strip GST_PLAY_FLAG_AUDIO (0x2) so loop clips with an audio stream stay silent and synced.
         flags = pb.get_property("flags")
         pb.set_property("flags", int(flags) & ~2)
-        self._loop_atf_hid = pb.connect("about-to-finish", self._on_loop_about_to_finish)
         bus = pb.get_bus()
         bus.add_signal_watch()
         self._loop_bus_watch_id = bus.connect("message", self._on_loop_bus_message)
         return pb
-
-    def _on_loop_about_to_finish(self, playbin: Gst.Element) -> None:
-        if self.phase != Phase.DONE:
-            playbin.set_property("uri", self._loop_uri)
 
     def _on_tracker_reappeared(self) -> None:
         if self.phase == Phase.DONE or not self._attached:
@@ -533,10 +528,35 @@ class Show:
 
     def _on_loop_bus_message(self, _bus: Gst.Bus, msg: Gst.Message) -> None:
         mtype = msg.type
-        if mtype == Gst.MessageType.EOS and self.loop_bin is not None and self.phase != Phase.DONE:
+        if mtype == Gst.MessageType.ASYNC_DONE and not self._loop_seg_armed and self.loop_bin is not None:
+            self._loop_seg_armed = True
+            self.loop_bin.seek(
+                1.0,
+                Gst.Format.TIME,
+                Gst.SeekFlags.FLUSH | Gst.SeekFlags.SEGMENT,
+                Gst.SeekType.SET,
+                0,
+                Gst.SeekType.NONE,
+                0,
+            )
+        elif mtype == Gst.MessageType.SEGMENT_DONE and self.loop_bin is not None and self.phase != Phase.DONE:
+            ok = self.loop_bin.seek(
+                1.0,
+                Gst.Format.TIME,
+                Gst.SeekFlags.SEGMENT,
+                Gst.SeekType.SET,
+                0,
+                Gst.SeekType.NONE,
+                0,
+            )
+            if not ok:
+                self.loop_bin.seek_simple(
+                    Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0
+                )
+        elif mtype == Gst.MessageType.EOS and self.loop_bin is not None and self.phase != Phase.DONE:
             self.loop_bin.seek_simple(
                 Gst.Format.TIME,
-                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT | Gst.SeekFlags.SEGMENT,
                 0,
             )
         elif mtype == Gst.MessageType.ERROR:
@@ -807,12 +827,6 @@ class Show:
         if callable(sub_reappear):
             sub_reappear(None)
         if self.loop_bin is not None:
-            if self._loop_atf_hid:
-                try:
-                    self.loop_bin.disconnect(self._loop_atf_hid)
-                except Exception:
-                    pass
-                self._loop_atf_hid = 0
             bus = self.loop_bin.get_bus()
             if self._loop_bus_watch_id:
                 bus.disconnect(self._loop_bus_watch_id)
