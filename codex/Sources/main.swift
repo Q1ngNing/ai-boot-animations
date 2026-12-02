@@ -338,6 +338,7 @@ final class Show {
     var stableSince = Date()
     enum SpaceState { case none, sliding, away }
     var spaceState = SpaceState.none   // 浮层正跟着桌面一起滑（sliding），或 ChatGPT 已经随桌面滑走、浮层留在它的桌面上（away）
+    var lastCoveredByOther = false   // 上一次跟随时目标窗口是否被别的 App 压着（切桌面期间拿不到新的窗口列表，用它决定层级）
     private(set) var paused = false   // 菜单「暂停循环背景」：画面停在当前这一帧，背景照样盖着
 
     init(pid: pid_t, target: TargetWindow, config: Config, withIntro: Bool,
@@ -463,7 +464,9 @@ final class Show {
             // 别的 App 到前台：它的窗口可能马上盖到 ChatGPT 上，窗口列表要晚几十毫秒才反映出来，先立刻降回普通层级，免得浮层压在它上面
             if let self, let app, app.processIdentifier != self.pid, app.processIdentifier != getpid() {
                 self.lastOtherActivation = Date()
-                if self.overlay.level != .normal {
+                // 切桌面时（正跟着桌面滑，或浮层不在当前桌面）不降层级：别的 App 的窗口在另一个桌面上，盖不到浮层；
+                // 降了又不能重新排序（会把浮层带到新桌面），滑回来时浮层会掉到目标窗口下面，整段滑动看不到背景
+                if self.overlay.level != .normal && self.spaceState == .none && self.overlay.isOnActiveSpace {
                     for w in [self.overlay, self.subWin, self.skipWin] { w.level = .normal }
                     // 切桌面时别的 App 会在新桌面上到前台，这时浮层不在当前桌面，重新排序会把它带到新桌面上
                     if self.lastTarget >= 0 && self.spaceState == .none && self.overlay.isOnActiveSpace {
@@ -510,6 +513,14 @@ final class Show {
         lastFrame = frame
     }
 
+    /// 切桌面那一刻，新桌面上的 App 可能已经到前台、把浮层降成了普通层级（那时 isOnActiveSpace 可能还没更新）。
+    /// 进入切桌面状态后恢复成浮动层级：只改层级、不重新排序，不会被带到别的桌面，滑回来时也压得住目标窗口。
+    /// 目标窗口原本就被别的 App 压着时保持普通层级，免得切回来时盖住那个 App。
+    private func keepFloatingWhileSwitchingSpace() {
+        guard !lastCoveredByOther, overlay.level != .floating else { return }
+        for w in [overlay, subWin, skipWin] { w.level = .floating }
+    }
+
     /// 跟着 ChatGPT 窗口移动/缩放，并保持正好压在它上面（不会盖到别的 App 的窗口）
     private func follow() -> TimeInterval {
         guard let t = findTargetWindow(pid: pid, overlayNumber: overlay.windowNumber) else {
@@ -517,6 +528,7 @@ final class Show {
             // 滑走的那一刻 isOnActiveSpace 可能还没更新，不能单靠它
             if overlay.isVisible && (spaceState != .none || !overlay.isOnActiveSpace) {
                 if spaceState != .away { spaceState = .away; log("ChatGPT 在别的桌面，浮层留在它的桌面上") }
+                keepFloatingWhileSwitchingSpace()
             } else {
                 if overlay.isVisible { overlay.orderOut(nil) }
                 sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
@@ -546,6 +558,7 @@ final class Show {
             && abs(t.cocoaFrame.width - lastFrame.width) < 1 && abs(t.cocoaFrame.height - lastFrame.height) < 1
             && movedWithDesktop {
             if spaceState != .sliding { spaceState = .sliding; log("切桌面：浮层跟着桌面一起平移，不藏也不动它") }
+            keepFloatingWhileSwitchingSpace()
             return 0.1
         }
         let wasFollowingSpace = spaceState != .none
@@ -571,6 +584,7 @@ final class Show {
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         // 别的 App 刚到前台的 0.3 秒内先不升（它的窗口可能正要盖上来，窗口列表还没反映）；ChatGPT 自己在前台不受限
         let otherJustActivated = frontPID != pid && Date().timeIntervalSince(lastOtherActivation) < 0.3
+        lastCoveredByOther = t.coveredByOtherApp
         let level: NSWindow.Level = !t.coveredByOtherApp && !otherJustActivated ? .floating : .normal
         // 先把层级定好再显示，直接排到最终位置，不经过「先到最前面、再退回 ChatGPT 上方」的中间状态
         let levelChanged = overlay.level != level
