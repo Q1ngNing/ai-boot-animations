@@ -329,7 +329,44 @@ namespace DeepSeekBootAnimation
         public const int GWL_EXSTYLE = -20, GWLP_HWNDPARENT = -8;
         public const long WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x8000000, WS_EX_APPWINDOW = 0x40000;
         public const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOZORDER = 4, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40, SWP_NOOWNERZORDER = 0x200;
-        public const uint LWA_ALPHA = 2, GW_OWNER = 4;
+        public const uint LWA_ALPHA = 2, GW_OWNER = 4, GW_HWNDPREV = 3;
+        public const long WS_EX_TOPMOST = 0x8;
+        [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+        [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO li);
+        [StructLayout(LayoutKind.Sequential)] struct SYSTEM_POWER_STATUS { public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag; public int BatteryLifeTime, BatteryFullLifeTime; }
+        [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS s);
+        [DllImport("powrprof.dll")] static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr scheme);
+        [DllImport("powrprof.dll")] static extern uint PowerReadACValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint v);
+        [DllImport("powrprof.dll")] static extern uint PowerReadDCValueIndex(IntPtr root, IntPtr scheme, ref Guid sub, ref Guid setting, out uint v);
+        [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+        static readonly Guid GUID_VIDEO_SUBGROUP = new Guid("7516B95F-F776-4464-8C53-06167F40CC99");
+        static readonly Guid GUID_VIDEO_POWERDOWN_TIMEOUT = new Guid("3C0BC021-C8A8-4E07-A973-6B14CBCB2B7E");
+
+        /// 用户多久没碰键盘鼠标了，毫秒
+        public static long IdleMs()
+        {
+            var li = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+            if (!GetLastInputInfo(ref li)) return -1;   // 读不到：调用方当作不知道，不暂停也不恢复
+            return unchecked((uint)Environment.TickCount - li.dwTime);
+        }
+
+        /// 当前电源计划里「多久不操作就关显示器」（插电 / 用电池分开），秒；设成「从不」或读不到返回 0
+        public static int DisplayOffAfterSec()
+        {
+            IntPtr scheme = IntPtr.Zero;
+            try
+            {
+                if (PowerGetActiveScheme(IntPtr.Zero, out scheme) != 0) return 0;
+                Guid sub = GUID_VIDEO_SUBGROUP, set = GUID_VIDEO_POWERDOWN_TIMEOUT; uint v;
+                SYSTEM_POWER_STATUS ps;
+                bool battery = GetSystemPowerStatus(out ps) && ps.ACLineStatus == 0;
+                uint r = battery ? PowerReadDCValueIndex(IntPtr.Zero, scheme, ref sub, ref set, out v)
+                                 : PowerReadACValueIndex(IntPtr.Zero, scheme, ref sub, ref set, out v);
+                return r == 0 && v > 0 ? (int)Math.Min(v, 86400u) : 0;
+            }
+            catch { return 0; }
+            finally { if (scheme != IntPtr.Zero) LocalFree(scheme); }
+        }
 
         public static long GetLong(IntPtr h, int i) { return IntPtr.Size == 8 ? GetWindowLongPtr64(h, i).ToInt64() : GetWindowLong32(h, i); }
         public static void SetLong(IntPtr h, int i, long v)
@@ -694,6 +731,7 @@ namespace DeepSeekBootAnimation
             EnsureOverlayStyle(true); // WPF 显示窗口时会重写扩展样式，显示后再补一次
             if (top != null) top.Show();
             Follow(true);
+            StackAboveTarget(); // #16：刚显示出来的浮层在所有普通窗口最上面，挪回目标窗口正上方
             long st = Native.GetLong(overlayH, Native.GWL_EXSTYLE);
             Log.W("浮层样式 0x" + st.ToString("X") + " layered=" + ((st & Native.WS_EX_LAYERED) != 0 ? 1 : 0) + " mode=" + Dev.OverlayMode);
 
@@ -846,6 +884,7 @@ namespace DeepSeekBootAnimation
         {
             var m = s as MediaElement;
             if (m == null || m != activeLoop || phase == Phase.Done) return; // 已经换下去的、或已经重建掉的旧播放器，不理它
+            if (paused) return; // 暂停期间迟到的放完通知不接棒；继续播放后看门狗发现停在最后一帧会手动接上
             SwapLoop(m, OtherLoop(m));
         }
 
@@ -1171,6 +1210,7 @@ namespace DeepSeekBootAnimation
             long now = clock.ElapsedMilliseconds;
             CheckRetire(now);
             DevHooks(now);
+            CheckIdle(now);
             if (pendingAt > 0 && now >= pendingAt && !hidden && !paused && phase == Phase.Revealed && introGone) // 暂停时先不重建，继续播放后再补
             {
                 pendingAt = RebuildLoops(pendingWhy) ? 0 : now + 1000; // 被退避挡住就过一秒再问
@@ -1286,6 +1326,22 @@ namespace DeepSeekBootAnimation
             int cmd = show ? 4 /*SW_SHOWNOACTIVATE*/ : 0 /*SW_HIDE*/;
             if (overlayH != IntPtr.Zero) Native.ShowWindow(overlayH, cmd);
             if (topH != IntPtr.Zero) Native.ShowWindow(topH, cmd);
+            if (show) StackAboveTarget(); // #16：重新显示也会被放到最上面
+        }
+
+        /// 把浮层挪到目标窗口正上方（只改前后顺序，不动位置、不抢焦点）。
+        /// #16：浮层新建或重新显示时，Windows 会把它放到所有普通窗口的最上面。设成附属窗口只保证它在目标窗口之上、不保证紧挨着，
+        /// 所以目标窗口被别的窗口（比如另一个开机动画的目标窗口）压着时，浮层会盖到那个窗口上面，直到点一下窗口、系统重排才回去
+        void StackAboveTarget()
+        {
+            if (overlayH == IntPtr.Zero || !Native.IsWindow(Target.Hwnd)) return;
+            IntPtr prev = Native.GetWindow(Target.Hwnd, Native.GW_HWNDPREV);   // 紧挨在目标窗口上面的那个窗口
+            if (prev == overlayH) return;                                       // 已经紧贴着
+            // 上面是置顶窗口（目标自己不是）：目标就是普通窗口里最上面的，浮层放到普通窗口最上面即可；插到置顶窗口后面会把浮层也变成置顶
+            if (prev != IntPtr.Zero && (Native.GetLong(prev, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) != 0
+                && (Native.GetLong(Target.Hwnd, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) == 0) prev = IntPtr.Zero;
+            // 插到 prev 后面 = 紧贴在目标窗口上面；prev 为 0 时就是 HWND_TOP。不带 NOOWNERZORDER 的话目标窗口会被一起拽上来
+            Native.SetWindowPos(overlayH, prev, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
         }
 
         /// 分层（整窗半透明）+ 不出现在任务栏 + 不抢焦点；透出后再加点击穿透。被冲掉就补回来
@@ -1455,11 +1511,46 @@ namespace DeepSeekBootAnimation
         public bool InIntro { get { return phase == Phase.Intro; } }
         public bool CanPause { get { return phase == Phase.Revealed; } }
 
+        // ── #7：没人用电脑时暂停循环背景，不挡显示器熄屏 ──
+        // WPF 的视频播放器（底层是 Windows Media Player）放视频时会一直告诉系统「有人在看视频」，显示器到点也不熄。
+        // 循环背景只是装饰：没人操作够久就自动暂停（画面停在当前帧），播放器不放了系统才按电源设置熄屏；一碰键盘鼠标马上接着放。
+        // 用户自己点的暂停不受影响，回来也不会被自动接着放
+        public static int IdlePauseLeadSec = 15;   // 离「关显示器时间」还剩这么多秒没人操作就暂停；熄屏时间不到 1 分钟时改为过一半就暂停
+        bool idlePaused;
+        long nextIdleCheckMs, nextPowerReadMs;
+        int displayOffSec;
+
+        void CheckIdle(long now)
+        {
+            if (now < nextIdleCheckMs) return;
+            nextIdleCheckMs = now + 1000;
+            if (now >= nextPowerReadMs) { displayOffSec = Native.DisplayOffAfterSec(); nextPowerReadMs = now + 60000; }
+            long idle = Native.IdleMs();
+            if (idle < 0) return;
+            long limit = displayOffSec >= 60 ? (displayOffSec - IdlePauseLeadSec) * 1000L : displayOffSec * 500L;
+            if (idlePaused)
+            {
+                if (!paused) { idlePaused = false; return; }                   // 被别的路子接着放了
+                if (displayOffSec > 0 && idle >= limit) return;                  // 还是没人
+                idlePaused = false;
+                Log.W(displayOffSec > 0 ? "有人操作了，自动接着放循环背景" : "关显示器改成了「从不」，自动接着放循环背景");
+                SetPaused(false);
+                return;
+            }
+            if (displayOffSec <= 0 || idle < limit || paused || phase != Phase.Revealed || !introGone || waitFrame) return;
+            // 正在重建 / 接缝时旧播放器还在放、暂停管不到它，等弄完下一秒再说。等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后
+            if (retiring != null || swapFrom != null) return;
+            Log.W("已 " + (idle / 1000) + " 秒没人操作（系统 " + displayOffSec + " 秒不操作关显示器），自动暂停循环背景，不挡熄屏");
+            SetPaused(true);
+            idlePaused = paused;
+        }
+
         // ── 暂停循环背景：画面停在当前这一帧，背景照样盖着；再点继续 ──
         bool paused;
-        public bool Paused { get { return paused; } }
+        public bool Paused { get { return paused && !idlePaused; } }
         public void SetPaused(bool p)
         {
+            if (idlePaused) { idlePaused = false; if (p == paused) return; } // 自动暂停时用户在菜单里点了「暂停」：转成用户自己的暂停，回来也不自动接着放
             if (phase != Phase.Revealed || p == paused) return;
             if (p)
             {
