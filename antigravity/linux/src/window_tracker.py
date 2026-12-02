@@ -692,6 +692,7 @@ class GnomeWaylandTracker(BaseTracker):
 
     _ATTACH_RETRY_MS = 1500
     _MAX_ATTACH_RETRIES = 10
+    _SLOW_ATTACH_RETRY_MS = 30000  # 快速重试用完后不彻底放弃，改成低频继续试
     _needs_reattach = False
     _attach_retry_timer_id = 0
     _attach_retry_count = 0
@@ -831,10 +832,15 @@ class GnomeWaylandTracker(BaseTracker):
                 pass
             self._attach_retry_timer_id = 0
 
+    def _attach_retry_delay_ms(self) -> int:
+        if self._attach_retry_count < self._MAX_ATTACH_RETRIES:
+            return self._ATTACH_RETRY_MS
+        return self._SLOW_ATTACH_RETRY_MS
+
     def _schedule_attach_retry(self) -> None:
-        if self._attach_retry_timer_id or self._attach_retry_count >= self._MAX_ATTACH_RETRIES:
+        if self._attach_retry_timer_id:
             return
-        self._attach_retry_timer_id = GLib.timeout_add(self._ATTACH_RETRY_MS, self._retry_attach)
+        self._attach_retry_timer_id = GLib.timeout_add(self._attach_retry_delay_ms(), self._retry_attach)
 
     def _retry_attach(self) -> bool:
         self._attach_retry_timer_id = 0
@@ -855,6 +861,7 @@ class GnomeWaylandTracker(BaseTracker):
         self._in_flight_sync = None
         self._last_sync_state = None
         self._last_attach_attempt_at = time.monotonic()
+        self._cancel_attach_retry()  # 这次就是一次尝试：旧定时器作废，失败后按当前档位重新排
         try:
             self.proxy.call_sync(
                 "AttachOverlay",
@@ -869,7 +876,10 @@ class GnomeWaylandTracker(BaseTracker):
         except Exception as exc:
             self._needs_reattach = True
             self._attach_retry_count += 1
-            log(f"GNOME 扩展 AttachOverlay 失败：{exc}")
+            if self._attach_retry_count <= self._MAX_ATTACH_RETRIES:
+                log(f"GNOME 扩展 AttachOverlay 失败：{exc}")
+            if self._attach_retry_count == self._MAX_ATTACH_RETRIES:
+                log(f"GNOME 扩展连续 {self._MAX_ATTACH_RETRIES} 次挂载失败，改为每 {self._SLOW_ATTACH_RETRY_MS // 1000} 秒重试一次")
             self._schedule_attach_retry()
 
     def _on_sync_overlay_done(self, proxy, res, seq: int, state: tuple[int, str, bool]) -> None:
@@ -878,6 +888,11 @@ class GnomeWaylandTracker(BaseTracker):
         try:
             proxy.call_finish(res)
         except Exception as exc:
+            if seq != self._sync_seq:
+                return  # 旧回执：之后已经发过新的同步或重新挂载过，不再据此处理
+            # 没拿到确认（含超时）：扩展那边可能已经照做了，也可能没有。清掉缓存，下次同步照发，
+            # 否则「隐藏」超时但实际生效后，之后的「显示」都会被去重吞掉，浮层一直藏着
+            self._last_sync_state = None
             if "Not overlay owner" in str(exc) and self._attached_info is not None:
                 self._needs_reattach = True
                 self._schedule_attach_retry()
@@ -889,15 +904,14 @@ class GnomeWaylandTracker(BaseTracker):
         self._attached_info = (gtk_window, target, title_hint)
         self._desired_visible = bool(visible)
         if self._needs_reattach:
-            if (
-                self._attach_retry_count < self._MAX_ATTACH_RETRIES
-                and (time.monotonic() - self._last_attach_attempt_at) >= (self._ATTACH_RETRY_MS / 1000.0)
-            ):
+            if (time.monotonic() - self._last_attach_attempt_at) >= (self._attach_retry_delay_ms() / 1000.0):
                 self.attach_overlay(gtk_window, target, title_hint=title_hint)
             if self._needs_reattach:
                 return
         state = (int(target.pid or 0), title_hint or "", bool(visible))
-        if state == self._last_sync_state:
+        # 有别的请求还在路上时不拿已确认的旧状态去重：比如「隐藏」在途时又要「显示」，
+        # 已确认的还是「显示」，若在这里去重，隐藏回执一到浮层就一直藏着
+        if self._in_flight_sync is None and state == self._last_sync_state:
             return
         if self._in_flight_sync is not None and self._in_flight_sync[1] == state:
             return
@@ -916,6 +930,7 @@ class GnomeWaylandTracker(BaseTracker):
         except Exception:
             if self._in_flight_sync == (seq, state):
                 self._in_flight_sync = None
+            self._last_sync_state = None  # 没发出去：之前在途的回执已作废，不能再拿旧缓存去重
 
     def detach_overlay(self, gtk_window) -> None:
         self._cancel_attach_retry()

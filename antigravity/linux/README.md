@@ -2,6 +2,8 @@
 
 > 属于 [Antigravity 开机动画](../README.md) 的 Linux 适配版，不修改 Antigravity 本体（`/opt/Antigravity` 等），独立运行、随时一键卸载。
 
+> 🧪 **实验性**：目前只在 Ubuntu GNOME 上实测过，KDE / Hyprland / X11 等环境欢迎试用并在 issue 里反馈。
+
 ## 效果与功能
 
 与 macOS / Windows 版保持一致：

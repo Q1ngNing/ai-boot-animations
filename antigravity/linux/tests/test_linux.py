@@ -1385,6 +1385,94 @@ class TrackerAndPowerTests(unittest.TestCase):
         tracker.sync_overlay(None, tw, False, title_hint="demo")
         self.assertEqual(tracker.proxy.call.call_count, 2)
 
+    def _bare_gnome_tracker(self) -> GnomeWaylandTracker:
+        tracker = GnomeWaylandTracker.__new__(GnomeWaylandTracker)
+        tracker.proxy = mock.MagicMock()
+        tracker._bus = None
+        tracker._signal_hid = 0
+        tracker._owner_sub_id = 0
+        tracker._target_appeared_cb = None
+        tracker._reappeared_cb = None
+        tracker._attached_info = None
+        tracker._last_sync_state = None
+        return tracker
+
+    def test_gnome_sync_not_swallowed_while_other_request_in_flight(self) -> None:
+        tracker = self._bare_gnome_tracker()
+        tw = TargetWindow(window_id="1", pid=9999, x=0, y=0, width=800, height=600)
+        visible = (9999, "demo", True)
+
+        # Visible confirmed
+        tracker.sync_overlay(None, tw, True, title_hint="demo")
+        tracker.proxy.call.call_args[0][5](tracker.proxy, mock.MagicMock())
+        self.assertEqual(tracker._last_sync_state, visible)
+
+        # Hide in flight, then show again before the hide reply: show must still be sent
+        tracker.sync_overlay(None, tw, False, title_hint="demo")
+        hide_cb = tracker.proxy.call.call_args[0][5]
+        tracker.sync_overlay(None, tw, True, title_hint="demo")
+        self.assertEqual(tracker.proxy.call.call_count, 3)
+        show_cb = tracker.proxy.call.call_args[0][5]
+
+        # Late hide reply must not overwrite the newer request
+        hide_cb(tracker.proxy, mock.MagicMock())
+        self.assertEqual(tracker._last_sync_state, visible)
+        self.assertNotEqual(tracker._last_sync_state, (9999, "demo", False))
+        show_cb(tracker.proxy, mock.MagicMock())
+        self.assertEqual(tracker._last_sync_state, visible)
+
+        # A stale "Not overlay owner" reply must not trigger a reattach
+        tracker.sync_overlay(None, tw, False, title_hint="demo")
+        stale_cb = tracker.proxy.call.call_args[0][5]
+        tracker.sync_overlay(None, tw, True, title_hint="demo")
+        newer_cb = tracker.proxy.call.call_args[0][5]
+        tracker.proxy.call_finish.side_effect = RuntimeError("Not overlay owner")
+        stale_cb(tracker.proxy, mock.MagicMock())
+        tracker.proxy.call_finish.side_effect = None
+        self.assertFalse(tracker._needs_reattach)
+        newer_cb(tracker.proxy, mock.MagicMock())
+        self.assertEqual(tracker._last_sync_state, visible)
+
+        # A timed-out hide (which may have taken effect) clears the cache so the next show is resent
+        tracker.sync_overlay(None, tw, False, title_hint="demo")
+        timeout_cb = tracker.proxy.call.call_args[0][5]
+        tracker.proxy.call_finish.side_effect = RuntimeError("dbus timeout")
+        timeout_cb(tracker.proxy, mock.MagicMock())
+        tracker.proxy.call_finish.side_effect = None
+        self.assertIsNone(tracker._last_sync_state)
+        tracker.sync_overlay(None, tw, True, title_hint="demo")
+        self.assertEqual(tracker.proxy.call.call_count, 7)
+
+        # A dispatch that raises synchronously also clears the cache
+        tracker.proxy.call.call_args[0][5](tracker.proxy, mock.MagicMock())
+        tracker.proxy.call.side_effect = RuntimeError("bus gone")
+        tracker.sync_overlay(None, tw, False, title_hint="demo")
+        tracker.proxy.call.side_effect = None
+        self.assertIsNone(tracker._last_sync_state)
+        self.assertIsNone(tracker._in_flight_sync)
+
+    def test_gnome_attach_keeps_retrying_slowly_after_max(self) -> None:
+        tracker = self._bare_gnome_tracker()
+        tw = TargetWindow(window_id="1", pid=9999, x=0, y=0, width=800, height=600)
+        tracker.proxy.call_sync.side_effect = RuntimeError("extension not ready")
+        delays: list[int] = []
+
+        def fake_timeout_add(ms, fn):
+            delays.append(ms)
+            return 77
+
+        with mock.patch("window_tracker.GLib.timeout_add", side_effect=fake_timeout_add):
+            tracker.attach_overlay(None, tw, title_hint="demo")
+            for _ in range(GnomeWaylandTracker._MAX_ATTACH_RETRIES + 2):
+                tracker._attach_retry_timer_id = 0
+                tracker._retry_attach()
+        fast = GnomeWaylandTracker._ATTACH_RETRY_MS
+        slow = GnomeWaylandTracker._SLOW_ATTACH_RETRY_MS
+        n = GnomeWaylandTracker._MAX_ATTACH_RETRIES
+        self.assertEqual(delays, [fast] * (n - 1) + [slow] * (len(delays) - n + 1))
+        self.assertGreater(len(delays), GnomeWaylandTracker._MAX_ATTACH_RETRIES)
+        self.assertTrue(tracker._needs_reattach)
+
     def test_fallback_tracker_non_fullscreen(self) -> None:
         fb = FallbackTracker("no backend")
         self.assertFalse(fb.can_track_windows)

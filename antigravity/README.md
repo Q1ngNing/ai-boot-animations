@@ -57,6 +57,8 @@ cd ai-boot-animations/antigravity
 
 ### Linux
 
+> 🧪 **实验性**：目前只在 Ubuntu GNOME 上实测过，其他桌面环境欢迎试用并在 issue 里反馈。
+
 支持 **X11**（任意桌面）、**GNOME Wayland**（45–50，含配套窗口跟随扩展）、**KDE Plasma Wayland** 与 **Hyprland**。使用原生 GTK 4 + GStreamer，不修改 Antigravity 本体。
 
 **一行命令安装**：
