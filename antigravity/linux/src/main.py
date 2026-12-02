@@ -48,8 +48,14 @@ _CTRL_XML = f"""
 <node>
   <interface name="{APP_BUS_ID}">
     <method name="ShowSettings"/>
-    <method name="PreviewIntro"/>
-    <method name="PreviewLoop"/>
+    <method name="PreviewIntro">
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="message" direction="out"/>
+    </method>
+    <method name="PreviewLoop">
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="message" direction="out"/>
+    </method>
     <method name="StopShow"/>
     <method name="Quit"/>
   </interface>
@@ -105,6 +111,25 @@ class Controller:
             return True
         except Exception:
             return False
+
+    def _delegate_preview(self, method: str) -> tuple[bool, bool, str]:
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            res = bus.call_sync(
+                APP_BUS_ID,
+                CTRL_DBUS_PATH,
+                APP_BUS_ID,
+                method,
+                None,
+                GLib.VariantType("(bs)"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            ok, msg = res.unpack()
+            return True, bool(ok), str(msg)
+        except Exception:
+            return False, False, ""
 
     def acquire_single_instance_or_notify(self) -> bool:
         Config.config_dir().mkdir(parents=True, exist_ok=True)
@@ -192,12 +217,21 @@ class Controller:
         )
 
     def _on_ctrl_method(self, _conn, _sender, _path, _iface, method: str, _params, invocation) -> None:
+        if method in ("PreviewIntro", "PreviewLoop"):
+            fn = self._run_preview_intro if method == "PreviewIntro" else self._run_preview_loop
+
+            def _run_and_reply() -> bool:
+                try:
+                    ok, msg = fn()
+                    invocation.return_value(GLib.Variant("(bs)", (bool(ok), msg)))
+                except Exception as exc:
+                    invocation.return_value(GLib.Variant("(bs)", (False, str(exc))))
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(_run_and_reply)
+            return
         if method == "ShowSettings":
             GLib.idle_add(self.open_settings)
-        elif method == "PreviewIntro":
-            GLib.idle_add(self.preview_intro)
-        elif method == "PreviewLoop":
-            GLib.idle_add(self.preview_loop)
         elif method == "StopShow":
             GLib.idle_add(self.stop_show)
         elif method == "Quit":
@@ -488,20 +522,33 @@ class Controller:
         self.update_config(lambda c: setattr(c, "loop_background", not c.loop_background))
         log(f"循环背景 → {self.config.loop_background}")
 
-    def preview_intro(self) -> None:
+    def _run_preview_intro(self) -> tuple[bool, str]:
         self.config = Config.load()
         if not self.start_on_current_window(with_intro=True, exit_when_done=False):
+            msg = "没找到正在运行的 Antigravity 窗口（可用 --target-title 指定测试窗口）。"
             log("预览失败：没找到 Antigravity 窗口")
+            return False, msg
+        return True, ""
 
-    def preview_loop(self) -> None:
+    def preview_intro(self) -> None:
+        self._run_preview_intro()
+
+    def _run_preview_loop(self) -> tuple[bool, str]:
         self.config = Config.load()
         if self.tracker is not None and not self.tracker.supports_loop_background:
             note = self.tracker.status_note or "当前桌面尚未连接窗口追踪后端，暂不支持开启常驻循环背景。"
             log(f"开启循环背景失败：{note}")
-            self._notify_desktop("无法开启循环背景", note, urgent=False)
-            return
+            return False, note
         if not self.start_on_current_window(with_intro=False, exit_when_done=False):
+            msg = "没找到正在运行的 Antigravity 窗口（可用 --target-title 指定测试窗口）。"
             log("开启循环背景失败：没找到 Antigravity 窗口")
+            return False, msg
+        return True, ""
+
+    def preview_loop(self) -> None:
+        ok, msg = self._run_preview_loop()
+        if not ok and self.tracker is not None and not self.tracker.supports_loop_background:
+            self._notify_desktop("无法开启循环背景", msg, urgent=False)
 
     def stop_show(self) -> None:
         if self.show is not None:
@@ -771,9 +818,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     if can_delegate_preview:
         method = "PreviewLoop" if args.loop_only else "PreviewIntro"
-        if ctrl._notify_running_instance(method):
-            log(f"已通知正在运行的实例执行 {method}")
-            return 0
+        reached, ok, err_msg = ctrl._delegate_preview(method)
+        if reached:
+            if ok:
+                log(f"已通知正在运行的实例执行 {method}")
+                return 0
+            print(err_msg or f"{method} 执行失败。", file=sys.stderr)
+            return 1
     if single_instance and not ctrl.acquire_single_instance_or_notify():
         log("已经有一个在运行，通知它弹出设置窗口后退出")
         return 0

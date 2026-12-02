@@ -220,7 +220,11 @@
                 overlay.skipSwitcher = true;
                 if (!target || (!wantAbove && fullyCovered)) {
                     overlay.keepAbove = false;
+                    if (!overlay.minimized)
+                        overlay.minimized = true;
                 } else {
+                    if (overlay.minimized)
+                        overlay.minimized = false;
                     if (target.onAllDesktops) {
                         overlay.onAllDesktops = true;
                     } else if (Array.isArray(target.desktops) && Array.isArray(overlay.desktops)) {

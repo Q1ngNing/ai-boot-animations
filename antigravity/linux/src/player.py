@@ -184,7 +184,7 @@ class Show:
         self._loop_is_playing = False
         self._follow_interval_ms = 0
         self._attached = False
-        self._surface_signals_connected = False
+        self._connected_surface = None
         self._last_input_region_state: tuple[int, bool, int, int] | None = None
 
         self._follow_timer_id = 0
@@ -374,8 +374,8 @@ class Show:
             ):
                 self.window.maximize()
         surface = self.window.get_surface()
-        if surface is not None and not self._surface_signals_connected:
-            self._surface_signals_connected = True
+        if surface is not None and surface is not self._connected_surface:
+            self._connected_surface = surface
             surface.connect("notify::width", lambda *_: self._on_surface_resized())
             surface.connect("notify::height", lambda *_: self._on_surface_resized())
         self._reapply_input_region(force=True)
@@ -486,10 +486,12 @@ class Show:
             title_hint=self.title_hint,
         )
         compositor_managed = bool(getattr(self.tracker, "compositor_manages_geometry", False))
+        vis_attr = getattr(self.tracker, "compositor_manages_visibility", None)
+        compositor_managed_visibility = compositor_managed if vis_attr is None else bool(vis_attr)
         if found is None or not found.visible:
             if self._last_visible:
                 self._last_visible = False
-                if not compositor_managed:
+                if not compositor_managed_visibility:
                     self.window.set_visible(False)
                 if self._attached:
                     self.tracker.sync_overlay(self.window, self.target, False, title_hint=self.title_hint)
@@ -500,13 +502,13 @@ class Show:
         self._fully_covered = bool(found.fully_covered)
         hide_for_occlusion = (
             self._fully_covered
-            and not compositor_managed
+            and not compositor_managed_visibility
             and self.phase == Phase.REVEALED
         )
         want_window_visible = not hide_for_occlusion
         if self._last_visible != want_window_visible:
             self._last_visible = want_window_visible
-            if not compositor_managed:
+            if not compositor_managed_visibility:
                 self.window.set_visible(want_window_visible)
                 if want_window_visible:
                     self._reapply_input_region(force=True)
@@ -836,6 +838,7 @@ class Show:
             self.loop_bin = None
         self._loop_is_playing = False
 
+        self._connected_surface = None
         try:
             self.tracker.detach_overlay(self.window)
         except Exception:

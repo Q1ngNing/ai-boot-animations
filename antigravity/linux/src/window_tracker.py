@@ -158,6 +158,7 @@ class BaseTracker:
     name = "base"
     status_note = ""
     compositor_manages_geometry = False
+    compositor_manages_visibility: bool | None = None
     can_track_windows = True
     supports_loop_background = True
 
@@ -372,7 +373,7 @@ class X11Tracker(BaseTracker):
         self._atoms: dict[str, int] = {}
         self._above_state: dict[int, bool] = {}
         self._last_geom: dict[int, tuple[int, int, int, int]] = {}
-        self._restack_state: dict[int, tuple[bool, int]] = {}
+        self._restack_state: dict[int, tuple[int, float]] = {}
 
     def _atom(self, name: str) -> int:
         if name not in self._atoms:
@@ -638,6 +639,8 @@ class X11Tracker(BaseTracker):
                     stack = self._get_prop_ulongs(self.root, "_NET_CLIENT_LIST_STACKING")
                     if xid in stack and target_xid in stack and stack.index(xid) < stack.index(target_xid):
                         need_restack = True
+                    else:
+                        self._restack_state[xid] = (target_xid, now)
                 if need_restack:
                     self._send_restack_window(xid, target_xid, self._STACK_ABOVE)
                     self._restack_state[xid] = (target_xid, now)
@@ -685,6 +688,17 @@ class GnomeWaylandTracker(BaseTracker):
     name = "GNOME Wayland Extension"
     status_note = "GNOME Wayland 扩展已连接（精确跟随窗口与层级）"
     compositor_manages_geometry = True
+    compositor_manages_visibility = True
+
+    _ATTACH_RETRY_MS = 1500
+    _MAX_ATTACH_RETRIES = 10
+    _needs_reattach = False
+    _attach_retry_timer_id = 0
+    _attach_retry_count = 0
+    _last_attach_attempt_at = 0.0
+    _desired_visible = True
+    _sync_seq = 0
+    _in_flight_sync: tuple[int, tuple[int, str, bool]] | None = None
 
     def __init__(self) -> None:
         self.proxy = Gio.DBusProxy.new_for_bus_sync(
@@ -710,6 +724,13 @@ class GnomeWaylandTracker(BaseTracker):
         self._reappeared_cb: Callable[[], None] | None = None
         self._attached_info: tuple[object, TargetWindow, str | None] | None = None
         self._last_sync_state: tuple[int, str, bool] | None = None
+        self._needs_reattach = False
+        self._attach_retry_timer_id = 0
+        self._attach_retry_count = 0
+        self._last_attach_attempt_at = 0.0
+        self._desired_visible = True
+        self._sync_seq = 0
+        self._in_flight_sync = None
         self._bus = self.proxy.get_connection()
         if self._bus is not None:
             self._owner_sub_id = self._bus.signal_subscribe(
@@ -752,9 +773,13 @@ class GnomeWaylandTracker(BaseTracker):
 
     def _on_name_owner_changed(self, _conn, _sender, _path, _iface, _signal, params) -> None:
         _name, _old_owner, new_owner = params.unpack()
+        self._sync_seq += 1
+        self._in_flight_sync = None
         self._last_sync_state = None
         if not new_owner:
+            self._cancel_attach_retry()
             return
+        self._attach_retry_count = 0
         GLib.idle_add(self._handle_extension_reappeared)
 
     def _handle_extension_reappeared(self) -> bool:
@@ -797,9 +822,39 @@ class GnomeWaylandTracker(BaseTracker):
         except Exception:
             return None
 
+    def _cancel_attach_retry(self) -> None:
+        tid = getattr(self, "_attach_retry_timer_id", 0)
+        if tid:
+            try:
+                GLib.source_remove(tid)
+            except Exception:
+                pass
+            self._attach_retry_timer_id = 0
+
+    def _schedule_attach_retry(self) -> None:
+        if self._attach_retry_timer_id or self._attach_retry_count >= self._MAX_ATTACH_RETRIES:
+            return
+        self._attach_retry_timer_id = GLib.timeout_add(self._ATTACH_RETRY_MS, self._retry_attach)
+
+    def _retry_attach(self) -> bool:
+        self._attach_retry_timer_id = 0
+        if not self._needs_reattach or self._attached_info is None:
+            return False
+        gtk_window, target, title_hint = self._attached_info
+        self.attach_overlay(gtk_window, target, title_hint=title_hint)
+        if not self._needs_reattach:
+            self.sync_overlay(gtk_window, target, self._desired_visible, title_hint=title_hint)
+        return False
+
     def attach_overlay(self, gtk_window, target: TargetWindow, title_hint: str | None = None) -> None:
+        if not self._needs_reattach:
+            self._attach_retry_count = 0
+            self._desired_visible = True
         self._attached_info = (gtk_window, target, title_hint)
+        self._sync_seq += 1
+        self._in_flight_sync = None
         self._last_sync_state = None
+        self._last_attach_attempt_at = time.monotonic()
         try:
             self.proxy.call_sync(
                 "AttachOverlay",
@@ -808,14 +863,47 @@ class GnomeWaylandTracker(BaseTracker):
                 1000,
                 None,
             )
+            self._needs_reattach = False
+            self._attach_retry_count = 0
+            self._cancel_attach_retry()
         except Exception as exc:
+            self._needs_reattach = True
+            self._attach_retry_count += 1
             log(f"GNOME 扩展 AttachOverlay 失败：{exc}")
+            self._schedule_attach_retry()
+
+    def _on_sync_overlay_done(self, proxy, res, seq: int, state: tuple[int, str, bool]) -> None:
+        if self._in_flight_sync is not None and self._in_flight_sync[0] == seq:
+            self._in_flight_sync = None
+        try:
+            proxy.call_finish(res)
+        except Exception as exc:
+            if "Not overlay owner" in str(exc) and self._attached_info is not None:
+                self._needs_reattach = True
+                self._schedule_attach_retry()
+            return
+        if seq == self._sync_seq:
+            self._last_sync_state = state
 
     def sync_overlay(self, gtk_window, target: TargetWindow, visible: bool, title_hint: str | None = None) -> None:
+        self._attached_info = (gtk_window, target, title_hint)
+        self._desired_visible = bool(visible)
+        if self._needs_reattach:
+            if (
+                self._attach_retry_count < self._MAX_ATTACH_RETRIES
+                and (time.monotonic() - self._last_attach_attempt_at) >= (self._ATTACH_RETRY_MS / 1000.0)
+            ):
+                self.attach_overlay(gtk_window, target, title_hint=title_hint)
+            if self._needs_reattach:
+                return
         state = (int(target.pid or 0), title_hint or "", bool(visible))
         if state == self._last_sync_state:
             return
-        self._attached_info = (gtk_window, target, title_hint)
+        if self._in_flight_sync is not None and self._in_flight_sync[1] == state:
+            return
+        seq = self._sync_seq + 1
+        self._sync_seq = seq
+        self._in_flight_sync = (seq, state)
         try:
             self.proxy.call(
                 "SyncOverlay",
@@ -823,13 +911,18 @@ class GnomeWaylandTracker(BaseTracker):
                 Gio.DBusCallFlags.NONE,
                 500,
                 None,
-                None,
+                lambda proxy, res, s=seq, st=state: self._on_sync_overlay_done(proxy, res, s, st),
             )
-            self._last_sync_state = state
         except Exception:
-            pass
+            if self._in_flight_sync == (seq, state):
+                self._in_flight_sync = None
 
     def detach_overlay(self, gtk_window) -> None:
+        self._cancel_attach_retry()
+        self._needs_reattach = False
+        self._attach_retry_count = 0
+        self._sync_seq += 1
+        self._in_flight_sync = None
         self._attached_info = None
         self._last_sync_state = None
         try:
@@ -844,6 +937,11 @@ class GnomeWaylandTracker(BaseTracker):
             pass
 
     def close(self) -> None:
+        self._cancel_attach_retry()
+        self._needs_reattach = False
+        self._attach_retry_count = 0
+        self._sync_seq += 1
+        self._in_flight_sync = None
         if self._owner_sub_id and self._bus is not None:
             try:
                 self._bus.signal_unsubscribe(self._owner_sub_id)
@@ -871,6 +969,7 @@ class KWinWaylandTracker(BaseTracker):
     name = "KDE KWin Wayland"
     status_note = "KDE KWin 脚本已连接（精确跟随窗口）"
     compositor_manages_geometry = True
+    compositor_manages_visibility = False
 
     _IFACE_XML = f"""
     <node>
@@ -1060,7 +1159,10 @@ class HyprlandTracker(BaseTracker):
 
     def _ipc_batch(self, commands: list[str]) -> None:
         batch_str = " ; ".join(commands)
-        self._ipc_raw(f"[[BATCH]]{batch_str}", fallback_args=["hyprctl", "--batch", batch_str])
+        resp = self._ipc_raw(f"[[BATCH]]{batch_str}", fallback_args=["hyprctl", "--batch", batch_str])
+        compact = "".join(resp.split()).lower()
+        if not compact or compact.replace("ok", "") != "":
+            raise RuntimeError(f"Hyprland batch failed: {resp.strip()}")
 
     def find_target(self, target_pid: int | None = None, title_hint: str | None = None) -> TargetWindow | None:
         try:

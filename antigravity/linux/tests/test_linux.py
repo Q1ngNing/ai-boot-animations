@@ -31,6 +31,7 @@ from window_tracker import (  # noqa: E402
     FallbackTracker,
     GnomeWaylandTracker,
     HyprlandTracker,
+    KWinWaylandTracker,
     ProcessWatcher,
     TargetWindow,
     X11Tracker,
@@ -300,38 +301,45 @@ assert.strictEqual(reports[reports.length - 1].x, 220);
 assert.strictEqual(overlay.frameGeometry.x, 220);
 assert.strictEqual(overlay.frameGeometry.width, 1100);
 
-// 3. Another window covers & activates above target: overlay drops keepAbove
+// 3. Another window covers & activates above target: overlay drops keepAbove and minimizes
 workspace.activeWindow = other;
 workspace.stackingOrder = [target, overlay, other];
 workspace.stackingOrderChanged.emit();
 assert.strictEqual(overlay.keepAbove, false);
+assert.strictEqual(overlay.minimized, true);
 assert.strictEqual(reports[reports.length - 1].fullyCovered, true);
 
-// 4. Target restored on top, then minimized -> found: false
+// 4. Target restored on top, then minimized -> found: false, overlay minimized
 workspace.activeWindow = target;
 workspace.stackingOrder = [other, target, overlay];
 workspace.stackingOrderChanged.emit();
 assert.strictEqual(overlay.keepAbove, true);
+assert.strictEqual(overlay.minimized, false);
 target.minimized = true;
 target.minimizedChanged.emit();
 assert.strictEqual(reports[reports.length - 1].found, false);
 assert.strictEqual(overlay.keepAbove, false);
+assert.strictEqual(overlay.minimized, true);
 
-// 5. Unminimized, then switch to desktop 2 -> found: false
+// 5. Unminimized, then switch to desktop 2 -> found: false, overlay minimized
 target.minimized = false;
 target.minimizedChanged.emit();
 assert.strictEqual(reports[reports.length - 1].found, true);
+assert.strictEqual(overlay.minimized, false);
 workspace.currentDesktop = 2;
 workspace.currentDesktopChanged.emit();
 assert.strictEqual(reports[reports.length - 1].found, false);
+assert.strictEqual(overlay.minimized, true);
 
-// 6. Switch back to desktop 1, then close target -> found: false
+// 6. Switch back to desktop 1, then close target -> found: false, overlay minimized
 workspace.currentDesktop = 1;
 workspace.currentDesktopChanged.emit();
 assert.strictEqual(reports[reports.length - 1].found, true);
+assert.strictEqual(overlay.minimized, false);
 target.deleted = true;
 target.closed.emit();
 assert.strictEqual(reports[reports.length - 1].found, false);
+assert.strictEqual(overlay.minimized, true);
 """
         res = subprocess.run(["node", "-e", harness, str(tracker_js)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
@@ -742,6 +750,53 @@ class MainArgsAndTrayLifecycleTests(unittest.TestCase):
                 else:
                     os.environ["XDG_STATE_HOME"] = old_state
 
+    def test_cli_preview_delegate_failure_exits_nonzero(self) -> None:
+        import io
+        from gi.repository import GLib
+        import main as agba_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_cfg = os.environ.get("XDG_CONFIG_HOME")
+            old_state = os.environ.get("XDG_STATE_HOME")
+            os.environ["XDG_CONFIG_HOME"] = tmp
+            os.environ["XDG_STATE_HOME"] = tmp
+            try:
+                ctrl = agba_main.Controller(agba_main.parse_args(["--no-tray"]))
+                ctrl.tracker = FallbackTracker("fallback")
+                replies: list = []
+
+                class FakeInv:
+                    def return_value(self, val) -> None:
+                        replies.append(val)
+
+                with (
+                    mock.patch.object(ctrl.tracker, "find_target", return_value=None),
+                    mock.patch("main.GLib.idle_add", side_effect=lambda fn, *a: (fn(*a), 1)[1]),
+                ):
+                    ctrl._on_ctrl_method(None, None, None, None, "PreviewIntro", None, FakeInv())
+                self.assertEqual(len(replies), 1)
+                ok, msg = replies[0].unpack()
+                self.assertFalse(ok)
+                self.assertIn("没找到", msg)
+
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch.object(agba_main.Controller, "_delegate_preview", return_value=(True, False, "没找到目标窗口")),
+                    mock.patch("sys.stderr", stderr_buf),
+                ):
+                    rc = agba_main.main(["--preview"])
+                self.assertEqual(rc, 1)
+                self.assertIn("没找到目标窗口", stderr_buf.getvalue())
+            finally:
+                if old_cfg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_cfg
+                if old_state is None:
+                    os.environ.pop("XDG_STATE_HOME", None)
+                else:
+                    os.environ["XDG_STATE_HOME"] = old_state
+
 
 class InstallerAndUninstallerTests(unittest.TestCase):
     @staticmethod
@@ -998,6 +1053,60 @@ echo "AFTER_UNINSTALL_DIS=$(env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND {gs
             self.assertTrue(state_file.is_file(), "gnome-ext-state.json must be preserved on restore failure")
             self.assertTrue(ext_dir.is_dir(), "extension directory must be preserved on restore failure")
 
+    def test_uninstall_preserves_state_and_fails_when_gsettings_missing(self) -> None:
+        linux_dir = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_bin = base / "bin"
+            fake_bin.mkdir()
+            for tool in ("bash", "env", "python3", "rm", "tr", "awk", "ps", "grep", "cat", "sed", "dirname", "mkdir"):
+                p = shutil.which(tool)
+                if p and not (fake_bin / tool).exists():
+                    (fake_bin / tool).symlink_to(p)
+
+            home_dir = base / "home"
+            xdg_data = home_dir / ".local" / "share"
+            xdg_cfg = home_dir / ".config"
+            xdg_cache = home_dir / ".cache"
+            xdg_state = home_dir / ".local" / "state"
+            ext_dir = xdg_data / "gnome-shell" / "extensions" / "antigravity-boot-animation@wynneceles.github.io"
+            state_dir = xdg_state / "antigravity-boot-animation"
+            ext_dir.mkdir(parents=True)
+            state_dir.mkdir(parents=True)
+            (ext_dir / "extension.js").write_text("// ext", encoding="utf-8")
+            state_file = state_dir / "gnome-ext-state.json"
+            state_file.write_text('{"in_enabled": true, "in_disabled": false}\n', encoding="utf-8")
+
+            env = os.environ.copy()
+            env["HOME"] = str(home_dir)
+            env["XDG_DATA_HOME"] = str(xdg_data)
+            env["XDG_CONFIG_HOME"] = str(xdg_cfg)
+            env["XDG_CACHE_HOME"] = str(xdg_cache)
+            env["XDG_STATE_HOME"] = str(xdg_state)
+            env["AGBA_PYTHON"] = sys.executable
+            env["PATH"] = str(fake_bin)
+            patched_uninst = base / "uninstall_missing_gs.sh"
+            patched_uninst.write_text(
+                (linux_dir / "uninstall.sh").read_text(encoding="utf-8").replace(
+                    'for cand in "/usr/bin/$name" "/usr/local/bin/$name" "/bin/$name"',
+                    f'for cand in {json.dumps(str(fake_bin))}/"$name"',
+                ),
+                encoding="utf-8",
+            )
+            patched_uninst.chmod(0o755)
+
+            res = subprocess.run(
+                ["bash", str(patched_uninst), "--from-app", "--skip-pid", "999999"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            self.assertIn("gsettings", res.stderr)
+            self.assertIn("卸载未完成", res.stderr)
+            self.assertTrue(state_file.is_file(), "gnome-ext-state.json must be preserved when gsettings is missing")
+            self.assertTrue(ext_dir.is_dir(), "extension directory must be preserved when gsettings is missing")
+
 
 class TrackerAndPowerTests(unittest.TestCase):
     def test_x11_error_handler_and_restack_no_crash(self) -> None:
@@ -1154,6 +1263,15 @@ class TrackerAndPowerTests(unittest.TestCase):
                     tracker.sync_overlay(None, tw, True)
                     batch_calls = [c for c in calls if c[:2] == ["hyprctl", "--batch"]]
                     self.assertEqual(len(batch_calls), 2)
+
+                    # Partial batch failure (e.g. "okWindow not foundok") must NOT cache _last_sync_state
+                    tracker._last_sync_state = None
+                    with mock.patch.object(tracker, "_ipc_raw", return_value="okWindow not foundok"):
+                        tracker.sync_overlay(None, tw, True)
+                        self.assertIsNone(tracker._last_sync_state)
+                    with mock.patch.object(tracker, "_ipc_raw", return_value="okokok"):
+                        tracker.sync_overlay(None, tw, True)
+                        self.assertIsNotNone(tracker._last_sync_state)
             finally:
                 if old_rt is None:
                     os.environ.pop("XDG_RUNTIME_DIR", None)
@@ -1163,6 +1281,26 @@ class TrackerAndPowerTests(unittest.TestCase):
                     os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
                 else:
                     os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = old_sig
+
+    def test_x11_restack_interval_avoids_repeated_stack_queries(self) -> None:
+        tracker = X11Tracker.__new__(X11Tracker)
+        tracker.x11 = mock.MagicMock()
+        tracker.dpy = 1
+        tracker.root = 10
+        tracker._atoms = {}
+        tracker._above_state = {100: False}
+        tracker._last_geom = {100: (0, 0, 800, 600)}
+        tracker._restack_state = {100: (200, 100.0)}
+        tracker._overlay_xid = lambda _w: 100
+        tw = TargetWindow(window_id="200", pid=123, x=0, y=0, width=800, height=600, covered_by_other=True, fully_covered=False)
+
+        with (
+            mock.patch.object(tracker, "_get_prop_ulongs", return_value=[200, 100]) as get_stack,
+            mock.patch("window_tracker.time.monotonic", side_effect=[100.6, 100.7]),
+        ):
+            tracker.sync_overlay(None, tw, True)
+            tracker.sync_overlay(None, tw, True)
+            self.assertEqual(get_stack.call_count, 1)
 
     def test_gnome_tracker_reattaches_on_name_owner_changed(self) -> None:
         import gi
@@ -1195,6 +1333,57 @@ class TrackerAndPowerTests(unittest.TestCase):
             tracker.subscribe_extension_reappeared(lambda: reattached.append(True))
             tracker._on_name_owner_changed(None, None, None, None, None, GLib.Variant("(sss)", ("n", ":1.2", ":1.3")))
             self.assertEqual(reattached, [True])
+
+    def test_gnome_tracker_retries_attach_and_caches_sync_only_on_success(self) -> None:
+        tracker = GnomeWaylandTracker.__new__(GnomeWaylandTracker)
+        tracker.proxy = mock.MagicMock()
+        tracker._bus = None
+        tracker._signal_hid = 0
+        tracker._owner_sub_id = 0
+        tracker._target_appeared_cb = None
+        tracker._reappeared_cb = None
+        tracker._attached_info = None
+        tracker._last_sync_state = None
+
+        tw = TargetWindow(window_id="1", pid=9999, x=0, y=0, width=800, height=600)
+
+        # Attach failure schedules retry and prevents SyncOverlay caching until attached
+        tracker.proxy.call_sync.side_effect = RuntimeError("extension not ready")
+        scheduled: list[tuple[int, object]] = []
+        with mock.patch("window_tracker.GLib.timeout_add", side_effect=lambda ms, fn: (scheduled.append((ms, fn)), 77)[1]):
+            tracker.attach_overlay(None, tw, title_hint="demo")
+        self.assertTrue(tracker._needs_reattach)
+        self.assertEqual(len(scheduled), 1)
+        self.assertEqual(scheduled[0][0], GnomeWaylandTracker._ATTACH_RETRY_MS)
+
+        # While _needs_reattach is True (within retry window), sync_overlay does not dispatch SyncOverlay
+        tracker.sync_overlay(None, tw, False, title_hint="demo")
+        self.assertEqual(tracker.proxy.call.call_count, 0)
+        self.assertIsNone(tracker._last_sync_state)
+
+        # Retry succeeds -> clears _needs_reattach and dispatches SyncOverlay for desired visible=False
+        tracker.proxy.call_sync.side_effect = None
+        tracker._retry_attach()
+        self.assertFalse(tracker._needs_reattach)
+        self.assertEqual(tracker.proxy.call.call_count, 1)
+        self.assertIsNone(tracker._last_sync_state)  # Not cached until callback succeeds
+
+        # Async callback failure does NOT cache _last_sync_state, so next sync_overlay retries
+        cb = tracker.proxy.call.call_args[0][5]
+        tracker.proxy.call_finish.side_effect = RuntimeError("dbus timeout")
+        cb(tracker.proxy, mock.MagicMock())
+        self.assertIsNone(tracker._last_sync_state)
+
+        tracker.sync_overlay(None, tw, False, title_hint="demo")
+        self.assertEqual(tracker.proxy.call.call_count, 2)
+        cb2 = tracker.proxy.call.call_args[0][5]
+        tracker.proxy.call_finish.side_effect = None
+        cb2(tracker.proxy, mock.MagicMock())
+        self.assertEqual(tracker._last_sync_state, (9999, "demo", False))
+
+        # Subsequent identical sync_overlay is deduplicated
+        tracker.sync_overlay(None, tw, False, title_hint="demo")
+        self.assertEqual(tracker.proxy.call.call_count, 2)
 
     def test_fallback_tracker_non_fullscreen(self) -> None:
         fb = FallbackTracker("no backend")
@@ -1309,6 +1498,39 @@ class TrackerAndPowerTests(unittest.TestCase):
                 show_fb.reveal(quick=False)
                 results["fb_phase_after_reveal"] = show_fb.phase
                 show_fb.teardown()
+
+                # KWin-style tracker (compositor_manages_geometry=True, compositor_manages_visibility=False)
+                # must still hide/restore GTK window when minimized/unminimized
+                class KWinDummyTracker(BaseTracker):
+                    name = "KWinDummy"
+                    compositor_manages_geometry = True
+                    compositor_manages_visibility = False
+
+                    def __init__(self, target: TargetWindow) -> None:
+                        self.current: TargetWindow | None = target
+
+                    def find_target(self, target_pid=None, title_hint=None):
+                        return self.current
+
+                self.assertFalse(KWinWaylandTracker.compositor_manages_visibility)
+                kwin_tracker = KWinDummyTracker(t1)
+                show_kwin = Show(
+                    app=a,
+                    tracker=kwin_tracker,
+                    media=media,
+                    target=t1,
+                    config=cfg,
+                    with_intro=True,
+                    on_done=lambda _s: None,
+                )
+                results["kwin_initial_visible"] = show_kwin.window.get_visible()
+                kwin_tracker.current = None
+                show_kwin._follow_tick()
+                results["kwin_minimized_visible"] = show_kwin.window.get_visible()
+                kwin_tracker.current = t1
+                show_kwin._follow_tick()
+                results["kwin_restored_visible"] = show_kwin.window.get_visible()
+                show_kwin.teardown()
                 a.quit()
 
             app.connect("activate", on_act)
@@ -1324,6 +1546,9 @@ class TrackerAndPowerTests(unittest.TestCase):
             self.assertTrue(results["fb_click_through"])
             self.assertFalse(results["fb_skip_visible"])
             self.assertEqual(results["fb_phase_after_reveal"], Phase.ENDING)
+            self.assertTrue(results["kwin_initial_visible"])
+            self.assertFalse(results["kwin_minimized_visible"])
+            self.assertTrue(results["kwin_restored_visible"])
 
 
 if __name__ == "__main__":

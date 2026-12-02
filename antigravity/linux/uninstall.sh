@@ -194,6 +194,13 @@ if has_gnome_shell_schema; then
             fi
         fi
     fi
+elif [ -f "$EXT_STATE_FILE" ]; then
+    if [ -z "${GSETTINGS_BIN:-}" ]; then
+        echo "错误：存在 GNOME 扩展状态记录，但未找到 gsettings，无法恢复扩展列表。" >&2
+    else
+        echo "错误：存在 GNOME 扩展状态记录，但无法访问 org.gnome.shell 配置架构，无法恢复扩展列表。" >&2
+    fi
+    GNOME_RESTORE_FAILED=1
 fi
 
 if [ "$GNOME_RESTORE_FAILED" -ne 0 ]; then
