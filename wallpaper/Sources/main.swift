@@ -84,6 +84,15 @@ enum Store {
     static let unsupported = "当前桌面设置不支持换静态壁纸/屏保"
     static let backupKey = "savedEntries"
     static let globalIdle = "/AllSpacesAndDisplays/Idle"
+    private static var wallpaperReloadPending = false
+    private static var dockRecolorPending = false
+
+    #if WALLPAPER_OFFLINE_TESTS
+    static func resetPendingReloads() {
+        wallpaperReloadPending = false
+        dockRecolorPending = false
+    }
+    #endif
 
     static func encode(_ value: Any) throws -> Data {
         try PropertyListSerialization.data(fromPropertyList: value, format: .binary, options: 0)
@@ -95,6 +104,29 @@ enum Store {
 
     static func choices(_ section: Plist) -> Choices? {
         (section["Content"] as? Plist)?["Choices"] as? Choices
+    }
+
+    // Configuration 是内嵌的 plist 数据。WallpaperAgent 重启后会重新编码，键序可能变化，
+    // 按字节比较会误判为「被改过」，导致每次屏幕通知都重写并重启 WallpaperAgent（壁纸闪一下）。
+    // 只有解码成字典的才按内容比；解码失败或顶层不是字典的保留原字节。
+    // 解码结果包一层，原字节（Data）永远不会和解码结果相等。
+    static func canonical(_ list: Choices) -> [Plist] {
+        list.map { choice in
+            var c = choice
+            if let data = choice["Configuration"] as? Data, let inner = (try? decode(data)) as? Plist {
+                c["Configuration"] = ["decodedConfiguration": inner]
+            }
+            return c
+        }
+    }
+
+    static func sameChoices(_ a: Choices, _ b: Choices) -> Bool {
+        (canonical(a) as NSArray).isEqual(to: canonical(b))
+    }
+
+    static func sameSection(_ a: Plist, _ b: Plist) -> Bool {
+        guard let ca = choices(a), let cb = choices(b) else { return (a as NSDictionary).isEqual(to: b) }
+        return sameChoices(ca, cb) && (replacing(a, with: []) as NSDictionary).isEqual(to: replacing(b, with: []))
     }
 
     static func replacing(_ section: Plist, with new: Choices) -> Plist {
@@ -144,6 +176,13 @@ enum Store {
               let location = config[desktop ? "url" : "module"] as? Plist,
               let raw = location["relative"] as? String, let path = filePath(raw) else { return false }
         return owned(path, kind) && !references(replacing(section, with: []), kind)
+    }
+
+    static func plainFrame(_ section: Plist, _ kind: Kind) -> Bool {
+        guard kind == .desktop, singleOwnedChoice(section, kind, inTemplate: true),
+              let data = choices(section)?.first?["Configuration"] as? Data,
+              let config = (try? decode(data)) as? Plist else { return false }
+        return config["type"] as? String == "imageFile"
     }
 
     static func readableChoice(_ choice: Plist) -> Bool {
@@ -355,12 +394,15 @@ enum Store {
         guard var root = (try? decode(before)) as? Plist else { throw Problem(unsupported) }
         let positions = try entries(root)
         var expected = [String: (choices: Choices, kind: Kind)](), resolved = Set<String>(), failures = [String]()
-        var changed = Set<Kind>(), needsSource = [String: Kind]()
-        func stage(_ next: Plist, at path: String, replacing section: Plist, kind: Kind) {
+        var changed = Set<Kind>(), needsSource = [String: Kind](), recolor = false
+        // recolor：底图在「用户原图」和「本应用首帧」之间换了，才需要重启 Dock 刷新菜单栏配色。
+        // 本应用几张首帧之间互换不重启 Dock，否则最小化的窗口会全部弹出来。
+        func stage(_ next: Plist, at path: String, replacing section: Plist, kind: Kind, recolors: Bool = true) {
             expected[path] = (choices(next)!, kind)
-            guard !(section as NSDictionary).isEqual(to: next) else { return }
+            guard !sameSection(section, next) else { return }
             put(next, at: path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)[...], in: &root)
             changed.insert(kind)
+            if kind == .desktop && recolors { recolor = true }
         }
         for kind in Kind.allCases {
             guard let action = actions[kind] else { continue }
@@ -393,8 +435,8 @@ enum Store {
                             guard validBackup(backup, kind), let data = backup as? Data,
                                   let original = try? decode(data),
                                   let oldChoices = (original as? Choices) ?? (original as? Plist).flatMap(choices),
-                                  (oldChoices as NSArray).isEqual(to: choices(section)!),
-                                  (original as? NSDictionary)?.isEqual(to: section) != false else {
+                                  sameChoices(oldChoices, choices(section)!),
+                                  (original as? Plist).map { sameSection($0, section) } != false else {
                                 failures.append("\(path) 已变化，保留现场与备份"); continue
                             }
                             if original is Choices { records[path] = try encode(section) }
@@ -402,7 +444,9 @@ enum Store {
                     }
                     next = replacing(section, with: target)
                 }
-                stage(next, at: path, replacing: section, kind: kind)
+                // 只有新旧都是本应用的标准首帧图片（imageFile、无附带文件）才跳过 Dock 重启。
+                let plainFrames = mine && plainFrame(section, kind) && plainFrame(next, kind)
+                stage(next, at: path, replacing: section, kind: kind, recolors: action.restoring || !plainFrames)
             }
         }
         // 先完成逐位置恢复，再为无备份的模板和局部屏保选取来源。
@@ -427,10 +471,19 @@ enum Store {
             guard try Data(contentsOf: url) == before else { throw Problem("系统设置已变化，已中止写入") }
             try save(records)
             try out.write(to: url, options: .atomic)
+            wallpaperReloadPending = true
+            if recolor { dockRecolorPending = true }
+        }
+        // 写盘后重载失败，下次就算配置相同也要重试，直到重载成功。
+        if wallpaperReloadPending && (!changed.isEmpty || failures.isEmpty) {
             try reload("WallpaperAgent")
-            // macOS 26 浅色模式下 Dock 会沿用旧底图的菜单栏配色；只是配色刷新，失败（如关机时 Dock 已退出）不算恢复失败。
-            if #available(macOS 26, *), changed.contains(.desktop) {
-                do { try reload("Dock") } catch { fputs("Dock 重载失败（已忽略，只影响菜单栏配色）：\(error.localizedDescription)\n", stderr) }
+            wallpaperReloadPending = false
+            if dockRecolorPending {
+                dockRecolorPending = false
+                // macOS 26 浅色模式下 Dock 会沿用旧底图的菜单栏配色；配色刷新失败只记日志。
+                if #available(macOS 26, *) {
+                    do { try reload("Dock") } catch { fputs("Dock 重载失败（已忽略，只影响菜单栏配色）：\(error.localizedDescription)\n", stderr) }
+                }
             }
         }
         guard let fresh = try decode(Data(contentsOf: url)) as? Plist else { throw Problem(unsupported) }
@@ -441,8 +494,7 @@ enum Store {
         }
         let checked = try entries(fresh, includingSystemDefault: !restoring.isEmpty, inspect: checkReferences)
         for (path, target) in expected {
-            guard let actual = checked[path], let list = choices(actual),
-                  (list as NSArray).isEqual(to: target.choices) else {
+            guard let actual = checked[path], let list = choices(actual), sameChoices(list, target.choices) else {
                 throw Problem("\(path) 写后核对失败，已保留备份")
             }
             if resolved.contains(path), references(actual, target.kind) { resolved.remove(path) }
@@ -636,13 +688,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
     }
 
-    func buildWindows() {
+    func buildWindows(_ screens: [NSScreen] = NSScreen.screens) {
         guard let url = anim.videoURL else { return }
-        windows = NSScreen.screens.map { WallpaperWindow(screen: $0, url: url) }
+        windowLayout = Self.layout(screens)
+        windows = screens.map { WallpaperWindow(screen: $0, url: url) }
         windows.forEach { $0.orderBack(nil) }
     }
 
-    func tearDown() { windows.forEach { $0.shutdown() }; windows = [] }
+    func tearDown() { windows.forEach { $0.shutdown() }; windows = []; windowLayout = nil }
 
     func applyDesktop(migrateSaver: Bool = false) {
         do {
@@ -755,11 +808,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
     @objc func quit() { NSApp.terminate(nil) }
+    // 关窗等操作也会发这个通知。底图每次都重新核对，内容没变时只读不写，有待重载才重启 WallpaperAgent。
+    // 系统晚写入的新屏位置也能在下次通知时补上。
+    // 显示器（编号、位置尺寸、缩放）没变时不重建窗口，免得视频从头播。
+    struct ScreenKey: Equatable { let id: UInt32; let frame: NSRect; let scale: CGFloat }
+    static func layout(_ screens: [NSScreen]) -> [ScreenKey] {
+        screens.map {
+            ScreenKey(id: ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0,
+                      frame: $0.frame, scale: $0.backingScaleFactor)
+        }
+    }
+    var windowLayout: [ScreenKey]?
     @objc func screensChanged() {
-        guard !waitingToQuit else { return }
-        if enabled { applyDesktop() }
-        tearDown()
-        refresh()
+        guard !waitingToQuit, enabled else { return }
+        let screens = NSScreen.screens, layout = Self.layout(screens)
+        applyDesktop()
+        if windowLayout != layout {
+            tearDown()
+            buildWindows(screens)
+            refresh()
+        }
     }
     @objc func sleep() { screensAsleep = true; refresh() }
     @objc func wake() { screensAsleep = false; refresh() }

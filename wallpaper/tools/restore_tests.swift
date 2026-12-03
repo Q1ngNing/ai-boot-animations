@@ -73,6 +73,76 @@ func runRestoreTests() throws {
                         records, failDock: true)
         try check(r.error == nil && r.records.isEmpty, "Dock 失败导致恢复报错或备份未清：\(r.error ?? "")")
     }
+    test("首帧之间切换样式不重启 Dock（否则最小化窗口会弹出）") {
+        let records = [desktop: try Store.encode(section(original, 3))]
+        let r = try run(index(["Desktop": section(old)], [:]), records, actions: [.desktop: .apply(new)], uninstall: false)
+        try check(r.error == nil && r.reloads == ["WallpaperAgent"], "换样式时重载了：\(r.reloads) \(r.error ?? "")")
+    }
+    test("系统重新编码首帧配置（字节不同、内容相同）时不重写、不重启") {
+        var item = new[0]
+        let cfg = try Store.decode(item["Configuration"] as! Data)
+        item["Configuration"] = try PropertyListSerialization.data(fromPropertyList: cfg, format: .xml, options: 0)
+        let reencoded: Choices = [item]
+        try check((reencoded as NSArray) != (new as NSArray), "测试数据没造出字节差异")
+        let records = [desktop: try Store.encode(section(original, 3))]
+        let r = try run(index(["Desktop": section(reencoded)], [:]), records, actions: [.desktop: .apply(new)], uninstall: false)
+        try check(r.error == nil && r.reloads.isEmpty && r.saves == 0, "内容相同却重写了：\(r.reloads) \(r.error ?? "")")
+    }
+    func xml(_ list: Choices) throws -> Choices {
+        try list.map { var c = $0; c["Configuration"] = try PropertyListSerialization.data(
+            fromPropertyList: try Store.decode($0["Configuration"] as! Data), format: .xml, options: 0); return c }
+    }
+    test("一处首帧一处原图混合启用仍重启 Dock") {
+        var root = index(["Desktop": section(old)], [:])
+        root["Displays"] = [space: ["Desktop": section(original)]]
+        let records = [desktop: try Store.encode(section(original, 3))]
+        let r = try run(root, records, actions: [.desktop: .apply(new)], uninstall: false)
+        try check(r.error == nil && r.reloads == desktopReloads, "混合启用重载有误：\(r.reloads) \(r.error ?? "")")
+    }
+    test("首帧带附带文件时不算标准首帧，照常重启 Dock") {
+        var item = old[0]; item["Files"] = ["x"]
+        let records = [desktop: try Store.encode(section(original, 3))]
+        let r = try run(index(["Desktop": section([item])], [:]), records, actions: [.desktop: .apply(new)], uninstall: false)
+        try check(r.error == nil && r.reloads == desktopReloads, "非标准首帧却跳过了 Dock：\(r.reloads) \(r.error ?? "")")
+    }
+    test("首帧配置缺 type 时不算标准首帧，照常重启 Dock") {
+        let noType = try image(Store.frames.appendingPathComponent("claude.png")).map { c -> Plist in
+            var c = c; var cfg = try Store.decode(c["Configuration"] as! Data) as! Plist
+            cfg.removeValue(forKey: "type"); c["Configuration"] = try Store.encode(cfg); return c }
+        let records = [desktop: try Store.encode(section(original, 3))]
+        let r = try run(index(["Desktop": section(noType)], [:]), records, actions: [.desktop: .apply(new)], uninstall: false)
+        try check(r.error == nil && r.reloads == desktopReloads, "缺 type 却跳过了 Dock：\(r.reloads) \(r.error ?? "")")
+    }
+    test("写后系统重新编码配置，核对仍通过") {
+        let r = try run(index(["Desktop": section(original)], [:]), actions: [.desktop: .apply(new)], uninstall: false,
+                        onReload: { url in
+            var root = try Store.decode(Data(contentsOf: url)) as! Plist
+            var g = root["AllSpacesAndDisplays"] as! Plist
+            g["Desktop"] = section(try xml(new))
+            root["AllSpacesAndDisplays"] = g
+            try Store.encode(root).write(to: url)
+        })
+        try check(r.error == nil, "重新编码被当成写坏：\(r.error ?? "")")
+    }
+    test("原图仅被重新编码时复用备份，真改内容仍拒绝覆盖") {
+        let saved = [desktop: try Store.encode(original)]
+        let same = try run(index(["Desktop": section(try xml(original))], [:]), saved, actions: [.desktop: .apply(new)], uninstall: false)
+        try check(same.error == nil, "重新编码的原图被当成已变化：\(same.error ?? "")")
+        let changed = try run(index(["Desktop": section(manual)], [:]), saved, actions: [.desktop: .apply(new)], uninstall: false)
+        try check(changed.error?.contains("已变化") == true, "原图真变了却没拦住")
+    }
+    test("解不开的原字节与内含同样字节的 plist 不算相同") {
+        let raw = Data([0xff, 0x00, 0x42])
+        let a: Choices = [["Configuration": raw, "Files": [Any](), "Provider": "com.example.other"]]
+        let wrapped = try PropertyListSerialization.data(fromPropertyList: raw, format: .binary, options: 0)
+        let b: Choices = [["Configuration": wrapped, "Files": [Any](), "Provider": "com.example.other"]]
+        try check(!Store.sameChoices(a, b), "原字节与包了一层的 plist 被判成相同")
+        try check(Store.sameChoices(try xml(new), new), "内容相同的首帧配置被判成不同")
+    }
+    test("从用户原图启用仍刷新菜单栏配色") {
+        let r = try run(index(["Desktop": section(original)], [:]), actions: [.desktop: .apply(new)], uninstall: false)
+        try check(r.error == nil && r.reloads == desktopReloads, "启用时重载次数有误：\(r.reloads) \(r.error ?? "")")
+    }
     let clean = ["Desktop": section(manual), "Idle": section(userSaver)]
     let orphan = "/Displays/" + space + "/Desktop"
     let orphanRecord = [orphan: try Store.encode(original)]
@@ -204,8 +274,51 @@ func runRestoreTests() throws {
             } else { try check(r.error == nil && r.records.isEmpty, "时间戳变化导致误报") }
         }
     }
+    test("WallpaperAgent 重载失败后，相同配置继续重试直到成功") {
+        let actions: [Kind: Store.Action] = [.desktop: .apply(new)]
+        let message = "模拟 WallpaperAgent 重载失败"
+        let fail: (URL) throws -> Void = { _ in throw Problem(message) }
+        let expected = index(["Desktop": section(new)], [:])
+        let first = try run(index(["Desktop": section(original)], [:]), actions: actions, uninstall: false, onReload: fail)
+        try check(first.error == message && first.reloads == ["WallpaperAgent"] && first.saves == 1 && equal(first.root, expected),
+                  "首次重载失败时配置应已写盘，且应返回重载错误")
+        let failedRetry = try run(first.root, first.records, actions: actions, uninstall: false, onReload: fail)
+        try check(failedRetry.error == message && failedRetry.reloads == ["WallpaperAgent"] && failedRetry.saves == 0,
+                  "相同配置应重试，重载再次失败时应继续报错")
+        let retry = try run(failedRetry.root, failedRetry.records, actions: actions, uninstall: false)
+        try check(retry.error == nil && retry.reloads == desktopReloads && retry.saves == 0, "重试应补刷配色且不重写配置")
+        let settled = try run(retry.root, retry.records, actions: actions, uninstall: false)
+        try check(settled.error == nil && settled.reloads.isEmpty && settled.saves == 0, "重试成功后不应再次重载")
+    }
+    test("首帧互换时 WallpaperAgent 重载失败，重试成功也不重启 Dock") {
+        let actions: [Kind: Store.Action] = [.desktop: .apply(new)]
+        let records = [desktop: try Store.encode(section(original, 3))]
+        let message = "模拟 WallpaperAgent 重载失败"
+        let first = try run(index(["Desktop": section(old)], [:]), records, actions: actions, uninstall: false,
+                            onReload: { _ in throw Problem(message) })
+        try check(first.error == message && first.reloads == ["WallpaperAgent"] && first.saves == 1 &&
+                  equal(first.root, index(["Desktop": section(new)], [:])), "首帧互换应先写盘，再返回重载错误")
+        let retry = try run(first.root, first.records, actions: actions, uninstall: false)
+        try check(retry.error == nil && retry.reloads == ["WallpaperAgent"] && retry.saves == 0, "首帧互换重试应只重载 WallpaperAgent")
+    }
+    test("待重载时遇到无写入的校验失败，保留现场并跳过重载") {
+        let actions: [Kind: Store.Action] = [.desktop: .apply(new)]
+        let message = "模拟 WallpaperAgent 重载失败"
+        let first = try run(index(["Desktop": section(original)], [:]), actions: actions, uninstall: false,
+                            onReload: { _ in throw Problem(message) })
+        try check(first.error == message && first.reloads == ["WallpaperAgent"] && first.saves == 1, "未建立待重载状态")
+
+        let manualRoot = index(["Desktop": section(manual)], [:])
+        let rejected = try run(manualRoot, first.records, actions: actions, uninstall: false)
+        try check(rejected.error?.contains("已变化，保留现场与备份") == true && rejected.reloads.isEmpty && rejected.saves == 0 &&
+                  equal(rejected.root, manualRoot) && equal(rejected.records, first.records), "校验失败时应保留现场和备份，并跳过重载")
+
+        let retry = try run(first.root, rejected.records, actions: actions, uninstall: false)
+        try check(retry.error == nil && retry.reloads == desktopReloads && retry.saves == 0, "校验失败后应保留待重载状态")
+    }
     var failures = 0
     for (name, test) in tests {
+        Store.resetPendingReloads()
         do { try test() } catch { failures += 1; fputs("\(name)：\(error.localizedDescription)\n", stderr) }
     }
     print("恢复与卸载离线检查：\(tests.count - failures) 通过，\(failures) 失败")
