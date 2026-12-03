@@ -5,7 +5,7 @@
 Combines all animation menu bar controls under a single ✨ icon, covering Claude, ChatGPT (including Codex), Antigravity (Gemini), and DeepSeek Harness. During installation, it migrates settings from any standalone editions and asks whether to uninstall them. Just like the standalone editions, it never modifies any files inside those four apps.
 
 - **Menu bar icon**: the ✨ icon from the Claude edition. Appears whenever any of the four apps is running.
-- **Two-level menu**: the first level lets you choose an app (lists only the apps installed on this Mac, with ● next to running apps); the second level has the full standalone menu: Play intro animation (「播放开屏动画」), Keep loop background (「保留循环背景」), Background opacity (「背景不透明度」), Intro volume (「开屏音量」), Play intro once (「播放一次开屏动画」), Enable / Turn off loop background (「开启 / 关掉循环背景」), and Pause loop background (「暂停循环背景」). Each app's settings are independent.
+- **Two-level menu**: the first level lets you choose an app (lists only the apps installed on this Mac, with ● next to running apps); the second level has the full standalone menu: Play intro animation (「播放开屏动画」), Keep loop background (「保留循环背景」), Freeze background on the last intro frame (「背景停在开屏最后一帧」), Background opacity (「背景不透明度」), Intro volume (「开屏音量」), Play intro once (「播放一次开屏动画」), Enable / Turn off loop background (「开启 / 关掉循环背景」), and Pause loop background (「暂停循环背景」). Each app's settings are independent.
 - **Settings window**: select the app at the top, then adjust that app's settings below. You can also open it by searching for `AIBootAnimations` in Spotlight.
 
 ## Installation
