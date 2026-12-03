@@ -326,6 +326,7 @@ final class Show {
     private var mouseMonitor: Any?
     private var dragTrackingUntil: TimeInterval = 0
     private static let dragReleaseGrace: TimeInterval = 0.06
+    private static let offListSlideLimit: TimeInterval = 1   // 切桌面的滑动不到 1 秒；浮层不在窗口列表里超过这么久就不再当成切桌面
     private var sleeping = false
     var inLoopAudio = false
     var endObserver: NSObjectProtocol?
@@ -335,6 +336,7 @@ final class Show {
     var stableSince = Date()
     enum SpaceState { case none, sliding, away }
     var spaceState = SpaceState.none   // 浮层正跟着桌面一起滑（sliding），或 Antigravity 已经随桌面滑走、浮层留在它的桌面上（away）
+    var offListSince: TimeInterval?   // 目标窗口开始被挪动、浮层又不在窗口列表里的起始时间
     var lastCoveredByOther = false   // 上一次跟随时目标窗口是否被别的 App 压着（切桌面期间拿不到新的窗口列表，用它决定层级）
     private(set) var paused = false   // 菜单「暂停循环背景」：画面停在当前这一帧，背景照样盖着
 
@@ -523,10 +525,14 @@ final class Show {
         guard let t = findTargetWindow(pid: pid, overlayNumber: overlay.windowNumber) else {
             // 刚才正跟着桌面滑，或浮层不在当前桌面 = 用户切到别的桌面了：浮层留在 Antigravity 那个桌面上，切回来时跟着桌面一起滑进来，不用等。
             // 滑走的那一刻 isOnActiveSpace 可能还没更新，不能单靠它
-            if overlay.isVisible && (spaceState != .none || !overlay.isOnActiveSpace) {
+            // 已经回到浮层所在的桌面、看得到浮层，却还是找不到目标窗口 = 窗口在别的桌面时被关掉了，照下面藏起来
+            let backWithoutTarget = spaceState == .away && overlay.isOnActiveSpace && overlay.occlusionState.contains(.visible)
+            if overlay.isVisible && !backWithoutTarget && (spaceState != .none || !overlay.isOnActiveSpace) {
                 if spaceState != .away { spaceState = .away; log("Antigravity 在别的桌面，浮层留在它的桌面上") }
                 keepFloatingWhileSwitchingSpace()
+                offListSince = nil
             } else {
+                if backWithoutTarget { spaceState = .none; log("回到桌面后找不到目标窗口，浮层藏起来") }
                 if overlay.isVisible { overlay.orderOut(nil) }
                 sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
             }
@@ -546,10 +552,13 @@ final class Show {
         // 两边挪得不一样多（例如拔掉外接显示器、改分辨率，系统各自挪窗口）就不是切桌面，照下面原本的做法藏起来、停稳再贴回去
         let movedWithDesktop: Bool
         if let o = t.overlayFrame {
+            offListSince = nil
             movedWithDesktop = (abs(o.minX - lastFrame.minX) >= 1 || abs(o.minY - lastFrame.minY) >= 1)
                 && abs(o.minX - t.cocoaFrame.minX) < 1 && abs(o.minY - t.cocoaFrame.minY) < 1
         } else {
-            movedWithDesktop = true
+            // 从窗口开始被挪动算起，超过 offListSlideLimit 还不在列表里就不是切桌面（例如拔掉外接显示器后窗口停在新位置），照下面藏起来、停稳再贴回去
+            if !frameChanged { offListSince = nil } else if offListSince == nil { offListSince = now }
+            movedWithDesktop = now - (offListSince ?? now) < Self.offListSlideLimit
         }
         if frameChanged && !sysAnim && overlay.isVisible && !trackingDrag
             && abs(t.cocoaFrame.width - lastFrame.width) < 1 && abs(t.cocoaFrame.height - lastFrame.height) < 1
