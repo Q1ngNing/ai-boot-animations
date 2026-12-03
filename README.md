@@ -1,5 +1,7 @@
 # AI Boot Animations · AI 应用开机动画
 
+[![License: GPL-3.0](https://img.shields.io/github/license/wynneceles/ai-boot-animations?color=blue)](LICENSE) [![Release](https://img.shields.io/github/v/release/wynneceles/ai-boot-animations?label=release)](https://github.com/wynneceles/ai-boot-animations/releases/latest) ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple) ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4) [![Stars](https://img.shields.io/github/stars/wynneceles/ai-boot-animations?style=social)](https://github.com/wynneceles/ai-boot-animations/stargazers)
+
 给 Mac 和 Windows 上的 AI 桌面应用加开机动画：打开应用时先放一段开屏，再透出真正的界面，留下一层半透明的动态背景。每个动画都是独立的小程序，**不修改应用本体**，随时一键卸载。
 
 | 应用 | 动画 | 安装 |
