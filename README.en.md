@@ -13,6 +13,7 @@ Add boot animations to AI desktop apps on macOS and Windows: whenever you open a
 | **Antigravity** (Google's AI coding tool) | Twin-blade Gemini girl: glowing line art → starlight at the blade tips → twin blades clashing, with sound effects, English voiceover, and subtitles; adjustable via the ✦ menu bar icon, can be installed alongside the Claude and GPT editions; available for macOS and Windows | [antigravity/](antigravity/README.en.md) |
 | **DeepSeek Harness** (DeepSeek's AI coding tool) | Deep-sea archer whale girl: glowing line art → leaping out of the sea and drawing a bow at the moon → arrow streaking past with a trail of light → opening eyes beneath the moon, with sound effects, English voiceover, and subtitles; adjustable via the 🐟 menu bar icon, can be installed alongside the Claude, GPT, and Gemini editions; available for macOS and Windows | [deepseek/](deepseek/README.en.md) |
 | **macOS All-in-One** | Combines all animation menu bar controls under a single ✨ icon; migrates settings from standalone editions during install and asks whether to uninstall them | [mac-all-in-one/](mac-all-in-one/README.en.md) |
+| **AI Wallpaper** (macOS only) | Turns the loop segments of all four boot animations into a live desktop wallpaper with a companion screen saver plugin (desktop and screen saver selectable independently); one-line install: `curl -fsSL https://raw.githubusercontent.com/wynneceles/ai-boot-animations/main/wallpaper/web-install.sh \| zsh` | [wallpaper/](wallpaper/README.en.md) |
 
 More animations coming soon.
 

@@ -13,6 +13,7 @@
 | **Antigravity**（Google 的 AI 编程工具） | Gemini 双剑少女：发光线稿 → 剑尖星芒 → 双剑相击，带音效、英文配音和字幕；菜单栏 ✦ 可调，和 Claude、GPT 版可以同时装；Mac 和 Windows 都有 | [antigravity/](antigravity/) |
 | **DeepSeek Harness**（DeepSeek 的 AI 编程工具） | 大肥鱼深海弓手：发光线稿 → 跃出海面对月张弓 → 箭拖着光尾消失 → 月下睁眼，带音效、英文配音和字幕；菜单栏 🐟 可调，和 Claude、GPT、Gemini 版可以同时装；Mac 和 Windows 都有 | [deepseek/](deepseek/) |
 | **Mac 四合一** | 所有动画菜单栏合并为一个 ✨ 进行管理，装的时候会搬走原版的设置，再问要不要卸掉原版 | [mac-all-in-one/](mac-all-in-one/) |
+| **AI Wallpaper**（仅 Mac） | 把四段开机动画的循环段放成动态桌面壁纸，另带系统屏保插件，桌面和屏保可分开选；一行安装：`curl -fsSL https://raw.githubusercontent.com/wynneceles/ai-boot-animations/main/wallpaper/web-install.sh \| zsh` | [wallpaper/](wallpaper/) |
 
 更多动画陆续加入。
 
