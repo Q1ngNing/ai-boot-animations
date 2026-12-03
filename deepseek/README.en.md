@@ -80,6 +80,7 @@ Combine the two toggles freely to control what plays **when opening DeepSeek Har
 
 - **Background opacity (「背景不透明度」)** (0–80%): how prominent the loop background is. Lower keeps text extra readable; higher adds more atmosphere. Default is 25%
 - **Intro volume (「开屏音量」)**: volume of the intro sound effects and voiceover. Stays silent when your computer is muted; the loop background itself is silent
+- **Freeze background on the last intro frame (「背景停在开屏最后一帧」)** (off by default): the intro plays as usual, then the background freezes on its last frame instead of decoding the loop video, which uses less CPU; turn it off to resume the loop right away
 
 **Now, on the DeepSeek Harness window:** without restarting DeepSeek Harness, you can trigger Play intro once (「播放一次开屏动画」), Enable loop background (「开启循环背景」), Pause loop background (「暂停循环背景」), or Turn off animation / background (「关掉动画 / 背景」) directly on the current window.
 
@@ -97,6 +98,7 @@ Combine the two toggles freely to control what plays **when opening DeepSeek Har
 | Key | Default | Description |
 |---|---|---|
 | `playIntro` / `loopBackground` | true / true | Same as the two toggles in the menu |
+| `staticBackground` | false | Freeze the background on the last intro frame instead of playing the loop video (same as the menu toggle) |
 | `residualAlpha` | 0.25 | Loop background opacity |
 | `introVolume` | 1.0 | Intro volume (the loop background is silent) |
 | `fadeStartSeconds` | 11.7 | Timestamp in the intro where the loop scene begins and the UI starts fading in |
