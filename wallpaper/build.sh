@@ -43,6 +43,11 @@ TMP_SAVER="$TMPB/output/AI Wallpaper.saver"
 mkdir -p "$TMP_APP/Contents/MacOS" "$TMP_APP/Contents/Resources"
 mkdir -p "$TMP_SAVER/Contents/MacOS" "$TMP_SAVER/Contents/Resources"
 
+# 独立测试入口使用临时 plist，备份写入和服务重载由测试接管。
+swiftc -module-cache-path "$MODCACHE" -D WALLPAPER_OFFLINE_TESTS -o "$TMPB/restore-tests" \
+  Sources/main.swift tools/restore_tests.swift -framework AppKit -framework AVFoundation
+"$TMPB/restore-tests"
+
 # 同时编出 Apple 芯片和 Intel 两份，再合成通用程序（保留完整错误输出）
 for ARCH in arm64 x86_64; do
   swiftc -O -module-cache-path "$MODCACHE" -target "$ARCH-apple-macos13" \

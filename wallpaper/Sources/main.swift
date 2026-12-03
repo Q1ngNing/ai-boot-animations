@@ -131,10 +131,15 @@ enum Store {
     }
 
     // 混合轮播、其他 Provider 或配置其他字段中的引用仅报告，不替用户改写。
-    static func singleOwnedChoice(_ section: Plist, _ kind: Kind) -> Bool {
+    static func singleOwnedChoice(_ section: Plist, _ kind: Kind, inTemplate: Bool = false) -> Bool {
         guard let list = choices(section), list.count == 1, let item = list.first,
               let data = item["Configuration"] as? Data, let config = try? decode(data) as? Plist else { return false }
         let desktop = kind == .desktop
+        if inTemplate {
+            guard item["Files"] == nil || (item["Files"] as? [Any])?.isEmpty == true,
+                  Set(config.keys).isSubset(of: desktop ? ["url", "type"] : ["module"]),
+                  config["type"] == nil || config["type"] as? String == "imageFile" else { return false }
+        }
         guard item["Provider"] as? String == "com.apple.wallpaper.choice." + (desktop ? "image" : "screen-saver"),
               let location = config[desktop ? "url" : "module"] as? Plist,
               let raw = location["relative"] as? String, let path = filePath(raw) else { return false }
@@ -217,7 +222,8 @@ enum Store {
     }
 
     // 逐层识别系统使用的位置。空间 ID 可以为空，位置字符串保留双斜杠。
-    static func entries(_ root: Plist, inspect: (String, Any) -> Void = { _, _ in }) throws -> [String: Plist] {
+    static func entries(_ root: Plist, includingSystemDefault: Bool = false,
+                        inspect: (String, Any) -> Void = { _, _ in }) throws -> [String: Plist] {
         var result = [String: Plist]()
         func position(_ value: Any, _ path: String) {
             inspect(path, value)
@@ -241,6 +247,7 @@ enum Store {
         guard let global = root["AllSpacesAndDisplays"],
               Set(root.keys).isSubset(of: ["AllSpacesAndDisplays", "SystemDefault", "Displays", "Spaces"]) else { throw Problem(unsupported) }
         position(global, "/AllSpacesAndDisplays")
+        if includingSystemDefault, let template = root["SystemDefault"] { position(template, "/SystemDefault") }
         try displays(root["Displays"], "/Displays")
         if let value = root["Spaces"] {
             guard let spaces = value as? Plist else { throw Problem(unsupported) }
@@ -298,10 +305,26 @@ enum Store {
         }
     }
 
+    static func templateSource(_ kind: Kind, in entries: [String: Plist], resolved: Set<String>) -> Choices? {
+        let suffix = "/" + kind.rawValue
+        var paths = ["/AllSpacesAndDisplays" + suffix]
+        if kind == .desktop {
+            let defaults = entries.keys.filter { $0.hasPrefix("/Spaces/") && $0.hasSuffix("/Default/Desktop") }.sorted()
+            paths.append("/Spaces//Default/Desktop")
+            if defaults.count == 1 { paths += defaults }
+            paths += defaults.filter(resolved.contains)
+            paths += resolved.filter { $0.hasSuffix(suffix) }.sorted()
+        }
+        for path in paths {
+            if let entry = entries[path], Kind.allCases.allSatisfy({ !references(entry, $0) }) { return choices(entry) }
+        }
+        return nil
+    }
+
     // 一次操作只提交一次，即使系统同时修改配置、写后核对失败，也不抢写第二遍。
     static func update(_ actions: [Kind: Action], uninstalling: Bool = false) throws {
         try migratePreferences()
-        var records = try backups()
+        let records = try backups()
         let restoring = actions.values.allSatisfy(\.restoring)
         let pending = records.keys.filter { path in actions.keys.contains { path.hasSuffix("/" + $0.rawValue) } }
         guard records.keys.allSatisfy({ p in Kind.allCases.contains { p.hasSuffix("/" + $0.rawValue) } }) else {
@@ -322,6 +345,13 @@ enum Store {
             }
             throw Problem("\(unsupported)（Index.plist：\(error.localizedDescription)；待恢复 \(pending.joined(separator: "、"))）")
         }
+        try updateIndex(actions, uninstalling: uninstalling, before: before, at: url, backups: records,
+                        save: { try persist($0, key: backupKey) }, reload: restart)
+    }
+
+    static func updateIndex(_ actions: [Kind: Action], uninstalling: Bool, before: Data, at url: URL,
+                            backups: Plist, save: (Plist) throws -> Void, reload: (String) throws -> Void) throws {
+        var records = backups
         guard var root = (try? decode(before)) as? Plist else { throw Problem(unsupported) }
         let positions = try entries(root)
         var expected = [String: (choices: Choices, kind: Kind)](), resolved = Set<String>(), failures = [String]()
@@ -374,24 +404,40 @@ enum Store {
                 }
             }
         }
+        // SystemDefault 没有历史备份。只在恢复时，借用普通位置恢复后的真实选择。
+        let restoring = actions.filter { $0.value.restoring }
+        if !restoring.isEmpty, let template = root["SystemDefault"] as? Plist,
+           restoring.keys.contains(where: { references(template, $0) }) {
+            let restored = try entries(root, includingSystemDefault: true)
+            var updated = template
+            for kind in restoring.keys {
+                let path = "/SystemDefault/" + kind.rawValue
+                guard let section = restored[path], singleOwnedChoice(section, kind, inTemplate: true) else { continue }
+                guard let list = templateSource(kind, in: restored, resolved: resolved) else {
+                    failures.append("\(path) 缺少可用的\(kind.title)恢复来源"); continue
+                }
+                updated[kind.rawValue] = replacing(section, with: list)
+                expected[path] = (list, kind)
+                changed.insert(kind)
+            }
+            root["SystemDefault"] = updated
+        }
         if !changed.isEmpty {
             let out = try encode(root)
             guard try Data(contentsOf: url) == before else { throw Problem("系统设置已变化，已中止写入") }
-            try persist(records, key: backupKey)
+            try save(records)
             try out.write(to: url, options: .atomic)
-            try restart("WallpaperAgent")
+            try reload("WallpaperAgent")
             // macOS 26 浅色模式下 Dock 会沿用旧底图的菜单栏配色。
-            if #available(macOS 26, *), changed.contains(.desktop) { try restart("Dock") }
+            if #available(macOS 26, *), changed.contains(.desktop) { try reload("Dock") }
         }
         guard let fresh = try decode(Data(contentsOf: url)) as? Plist else { throw Problem(unsupported) }
         func checkReferences(_ path: String, _ value: Any) {
-            for (kind, action) in actions where action.restoring && references(value, kind) {
+            for kind in restoring.keys where references(value, kind) {
                 failures.append("\(path) 仍有本应用的\(kind.title)资源引用")
             }
         }
-        let checked = try entries(fresh, inspect: checkReferences)
-        // 默认模板永不作为位置处理，仅在恢复时核对整份文件是否还有引用。
-        if let template = fresh["SystemDefault"] { checkReferences("/SystemDefault", template) }
+        let checked = try entries(fresh, includingSystemDefault: !restoring.isEmpty, inspect: checkReferences)
         for (path, target) in expected {
             guard let actual = checked[path], let list = choices(actual),
                   (list as NSArray).isEqual(to: target.choices) else {
@@ -401,7 +447,8 @@ enum Store {
         }
         var orphans = [String]()
         if uninstalling && failures.isEmpty {
-            orphans = pending.filter { path in
+            orphans = records.keys.filter { path in
+                actions.keys.contains { path.hasSuffix("/" + $0.rawValue) } &&
                 path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
                     .reduce(fresh as Any?) { ($0 as? Plist)?[String($1)] } == nil
             }.sorted()
@@ -409,7 +456,7 @@ enum Store {
         }
         if !resolved.isEmpty {
             for path in resolved { records.removeValue(forKey: path) }
-            try persist(records, key: backupKey)
+            try save(records)
             for path in orphans { fputs("已删除孤儿备份：\(path)\n", stderr) }
         }
         if !failures.isEmpty { throw Problem(failures.sorted().joined(separator: "；")) }
@@ -453,7 +500,8 @@ enum ScreenSaverSwitch {
         let idle = entries.filter { $0.key.hasSuffix("/Idle") }
         let pending = try Store.backups().keys.contains { idle[$0] != nil }
         if idle.values.contains(where: { Store.references($0, .idle) }) { return .on }
-        if pending || (idle.isEmpty && hasReference) { return .mixed }
+        let templatePending = root["SystemDefault"].map { Store.references($0, .idle) } ?? false
+        if pending || templatePending || (idle.isEmpty && hasReference) { return .mixed }
         guard !entries.isEmpty else { throw Problem(Store.unsupported) }
         return idle.isEmpty ? nil : .off
     }
@@ -715,6 +763,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func wake() { screensAsleep = false; refresh() }
 }
 
+#if WALLPAPER_OFFLINE_TESTS
+try runRestoreTests()
+#else
 // 两个命令行入口都在 AppKit 事件循环之前退出。
 let prepareUpgrade = CommandLine.arguments.contains("--prepare-upgrade")
 let restoreAndQuit = CommandLine.arguments.contains("--restore-and-quit")
@@ -742,3 +793,4 @@ let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
+#endif
