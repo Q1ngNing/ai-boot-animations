@@ -107,9 +107,15 @@ struct TargetWindow {
     let coveredByOtherApp: Bool
     let fullyCovered: Bool
     let overlayNeedsOrdering: Bool
+    /// 目标 App 自己的选文件面板、sheet、对话框排在主窗口前面并压着它：浮层要让到这些小窗下面
+    let ownDialogAbove: Bool
+    /// 最上面那个压着主窗口的同 App 小窗的窗口号，以及浮层此刻是不是排在它上面（sheet 挂在主窗口上，排在主窗口上方会连 sheet 一起盖住）
+    let ownDialogNumber: Int?
+    let overlayAboveDialog: Bool
 }
 
-func findClaudeWindow(pid: pid_t, overlayNumber: Int? = nil) -> TargetWindow? {
+/// preferred：上次跟随的窗口号。它还在屏上就继续跟它，不因为弹出更大的同 App 窗口（选文件面板等）就换目标
+func findClaudeWindow(pid: pid_t, overlayNumber: Int? = nil, preferred: Int? = nil, allowSwitch: Bool = true) -> TargetWindow? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                 kCGNullWindowID) as? [[String: Any]] else { return nil }
     var best: (Int, CGRect)?
@@ -121,6 +127,7 @@ func findClaudeWindow(pid: pid_t, overlayNumber: Int? = nil) -> TargetWindow? {
         if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
         let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
         if r.width < 300 || r.height < 200 { continue }
+        if num == preferred { best = (num, r); break }
         if best == nil || r.width * r.height > best!.1.width * best!.1.height { best = (num, r) }
     }
     guard let (num, r) = best, let primary = NSScreen.screens.first else { return nil }
@@ -130,26 +137,53 @@ func findClaudeWindow(pid: pid_t, overlayNumber: Int? = nil) -> TargetWindow? {
     var fullyCovered = false
     var overlayAboveTarget = false
     var coveringWindowBelowOverlay = false
+    var ownDialog = false
+    var frontMain: Int?   // 排在当前目标前面、又压着它的同 App 大窗：用户点了另一个主窗口
+    var dialogNumber: Int?
+    var overlaySeen = false
+    var overlayAboveDialog = false
     for w in list {
         let number = w[kCGWindowNumber as String] as? Int
         if number == num { break }
-        if let overlayNumber, number == overlayNumber { overlayAboveTarget = true }
-        guard let owner = w[kCGWindowOwnerPID as String] as? Int32, owner != pid, owner != me,
+        if let overlayNumber, number == overlayNumber { overlayAboveTarget = true; overlaySeen = true }
+        guard let owner = w[kCGWindowOwnerPID as String] as? Int32, owner != me,
               (w[kCGWindowLayer as String] as? Int) == 0,
               let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
         if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
         let bounds = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+        if owner == pid {
+            // 同 App 的小窗（选文件面板、sheet、对话框）排在主窗口前面且真压着它；太小的辅助窗口不算
+            let overlap = bounds.intersection(r)
+            // 透明度掉到 0.98 以下 = 对话框正在收回/淡出：当它已经关了，浮层马上回来，不等收回动画走完（等完再回来就会先看到一下黑底）
+            let dialogAlpha = w[kCGWindowAlpha as String] as? Double ?? 1
+            // 像对话框的才让：sheet（水平居中、顶边挂在主窗口顶上）或比主窗口小一圈的独立面板。
+            // 两样都不像、又大到能当主窗口 = 用户把同 App 的另一个主窗口提到了前面，改跟它，别把它当对话框
+            let sheetLike = abs(bounds.midX - r.midX) <= 4 && bounds.minY >= r.minY - 2 && bounds.minY <= r.minY + 80
+            let smallPanel = bounds.width <= r.width && bounds.height <= r.height && bounds.width * bounds.height <= r.width * r.height * 0.7
+            if !sheetLike && !smallPanel && dialogAlpha >= 0.98 && bounds.width >= 300 && bounds.height >= 200 && overlap.width >= 20 && overlap.height >= 20 {
+                if frontMain == nil { frontMain = number }
+                continue
+            }
+            if dialogAlpha >= 0.98, bounds.width >= 80, bounds.height >= 40, overlap.width >= 20, overlap.height >= 20 {
+                ownDialog = true
+                if dialogNumber == nil { dialogNumber = number; overlayAboveDialog = overlaySeen }
+                if overlayAboveTarget { coveringWindowBelowOverlay = true }
+            }
+            continue
+        }
         if bounds.intersects(r) {
             covered = true
             if overlayAboveTarget { coveringWindowBelowOverlay = true }
             if bounds.contains(r), (w[kCGWindowAlpha as String] as? Double ?? 1) >= 1 { fullyCovered = true }
         }
     }
+    if allowSwitch, let frontMain { return findClaudeWindow(pid: pid, overlayNumber: overlayNumber, preferred: frontMain, allowSwitch: false) }   // 只换一次，不来回递归
     // CG 坐标原点在主屏左上角，Cocoa 在主屏左下角
     let y = primary.frame.height - r.origin.y - r.height
     return TargetWindow(number: num, cocoaFrame: NSRect(x: r.origin.x, y: y, width: r.width, height: r.height),
                         coveredByOtherApp: covered, fullyCovered: fullyCovered,
-                        overlayNeedsOrdering: !overlayAboveTarget || coveringWindowBelowOverlay)
+                        overlayNeedsOrdering: !overlayAboveTarget || coveringWindowBelowOverlay,
+                        ownDialogAbove: ownDialog, ownDialogNumber: dialogNumber, overlayAboveDialog: overlayAboveDialog)
 }
 
 // MARK: - 把开屏和循环拼成一条时间线，放到末尾后跳回循环开始处
@@ -322,6 +356,10 @@ final class Show {
     var inLoopAudio = false
     var endObserver: NSObjectProtocol?
     var lastTarget = -1
+    var lastDialogKey = ""      // 「主窗口号/对话框号」，没对话框时为空
+    var dialogSince = Date()     // 这个对话框什么时候出现的
+    var dialogOrderTries = 0      // 已经试过几次把浮层排到对话框下面
+    var hiddenForDialog = false   // 排不下去（sheet 挂在主窗口上）：对话框开着期间先把浮层藏起来
     var lastFrame = NSRect.zero
     var sysAnim = false          // 窗口在做系统动画（最小化、还原、缩放、分屏）时浮层先藏起来
     var stableSince = Date()
@@ -331,6 +369,7 @@ final class Show {
          timeline: Timeline, onDone: @escaping (Show) -> Void) {
         self.pid = pid; self.config = config; self.withIntro = withIntro; self.onDone = onDone
         self.timeline = timeline
+        lastTarget = target.number   // 从一开始就粘住这个窗口
         item = AVPlayerItem(asset: timeline.asset)
         player.automaticallyWaitsToMinimizeStalling = false
 
@@ -496,14 +535,16 @@ final class Show {
 
     /// 跟着 Claude 窗口移动/缩放，并保持正好压在它上面（不会盖到别的 App 的窗口）
     private func follow() -> TimeInterval {
-        guard let t = findClaudeWindow(pid: pid, overlayNumber: overlay.windowNumber) else {
+        guard let t = findClaudeWindow(pid: pid, overlayNumber: overlay.windowNumber,
+                                       preferred: lastTarget >= 0 ? lastTarget : nil) else {
             if overlay.isVisible { overlay.orderOut(nil) }
             sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
+            hiddenForDialog = false; lastDialogKey = ""   // 目标离屏：对话框状态清掉，回来时重新判断
             if NSRunningApplication(processIdentifier: pid) == nil { finish(fast: true) }
             return 0.1   // 最小化期间查窗口列表很便宜，0.1 秒一查，还原时背景能马上回来
         }
         let now = ProcessInfo.processInfo.systemUptime
-        let frameChanged = t.cocoaFrame != lastFrame
+        let frameChanged = t.cocoaFrame != lastFrame && t.number == lastTarget   // 换跟另一个主窗口不算系统动画，直接跳过去
         let mouseDown = NSEvent.pressedMouseButtons & 1 != 0
         if mouseDown && (frameChanged || now <= dragTrackingUntil) {
             dragTrackingUntil = now + Self.dragReleaseGrace
@@ -529,7 +570,33 @@ final class Show {
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         // 别的 App 刚到前台的 0.3 秒内先不升（它的窗口可能正要盖上来，窗口列表还没反映）；Claude 自己在前台不受限
         let otherJustActivated = frontPID != pid && Date().timeIntervalSince(lastOtherActivation) < 0.3
-        let level: NSWindow.Level = !t.coveredByOtherApp && !otherJustActivated ? .floating : .normal
+        // App 自己弹出选文件面板、对话框时也降回普通层级、紧贴主窗口上方，让这些小窗露在浮层上面；关掉后恢复
+        let dialogKey = t.ownDialogAbove ? "\(t.number)/\(t.ownDialogNumber ?? -1)" : ""
+        if dialogKey != lastDialogKey {
+            // 连着换了一个对话框、或换了主窗口：隐藏状态和重试次数都从头来，不沿用上一个对话框的
+            if hiddenForDialog && !lastDialogKey.isEmpty && !dialogKey.isEmpty { hiddenForDialog = false }
+            lastDialogKey = dialogKey; dialogOrderTries = 0; dialogSince = Date()
+            log(t.ownDialogAbove ? "App 弹出对话框，浮层让到它下面" : "对话框关了，浮层恢复")
+            if !t.ownDialogAbove && hiddenForDialog { hiddenForDialog = false }   // 下面照常重新显示
+        }
+        if t.ownDialogAbove, let d = t.ownDialogNumber {
+            // 对话框开着：每 1/60 秒查一次，关掉时马上恢复浮动层级（慢了 App 先把主窗口提上来会闪黑）
+            // 浮层已经藏了：刚弹出的 1 秒内保持快，之后约 15 次/秒（关对话框时晚几十毫秒露面不会闪黑）
+            if hiddenForDialog { return Date().timeIntervalSince(dialogSince) < 1 ? 1.0 / 60 : 1.0 / 15 }
+            if t.overlayAboveDialog || !overlay.isVisible {
+                if dialogOrderTries >= 2 {
+                    // 排在对话框下面排不进去（sheet 和主窗口是一组）：对话框开着期间先藏起来，不挡选文件
+                    hiddenForDialog = true; overlay.orderOut(nil); log("对话框是挂在主窗口上的，浮层先藏起来")
+                    return 1.0 / 60
+                }
+                dialogOrderTries += 1
+                for w in [overlay, subWin, skipWin] where w.level != .normal { w.level = .normal }
+                overlay.order(.below, relativeTo: d)
+            }
+            if t.number != lastTarget { lastTarget = t.number; log("跟随窗口 \(t.number)") }
+            return 1.0 / 60
+        }
+        let level: NSWindow.Level = !t.coveredByOtherApp && !t.ownDialogAbove && !otherJustActivated ? .floating : .normal
         // 先把层级定好再显示，直接排到最终位置，不经过「先到最前面、再退回 Claude 上方」的中间状态
         let levelChanged = overlay.level != level
         if levelChanged {
