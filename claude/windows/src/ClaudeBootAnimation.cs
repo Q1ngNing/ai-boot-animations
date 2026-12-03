@@ -1008,9 +1008,9 @@ namespace ClaudeBootAnimation
             isStatic = false;
             ++staticToken;
             Log.W("静态背景关掉，恢复循环背景");
-            // 静态背景期间停掉了遮挡和空闲检查，清掉可能过期的原因（保留 AutoHidden），下一轮立刻重查
+            // 静态背景期间停掉了遮挡和空闲检查，清掉可能过期的原因（保留 AutoHidden 和手动「继续」豁免），下一轮立刻重查；
+            // 已经消失的原因会在重查时连同豁免一起清掉，仍成立的继续沿用豁免
             autoWhy &= ~(AutoCovered | AutoIdle);
-            autoMuted &= ~(AutoCovered | AutoIdle);
             nextCheckCoverTime = 0; nextIdleCheckMs = 0;
             if (loopA == null) CreateLoops();   // 播放器已经关掉了就重建
             else if (activeLoop != null) activeLoop.Play(); // 还在淡入、没来得及关：接着放（进静态前若暂停过，这里恢复）
@@ -1031,7 +1031,7 @@ namespace ClaudeBootAnimation
         /// 一直不动就一直盖着静态图，不按时间硬撤（不然露出黑底）；播放器卡住由 Watchdog 照常重建，新的动起来再撤
         void CheckStillLeave(long now)
         {
-            if (!stillLeaving || still == null) return;
+            if (!stillLeaving || still == null || hidden) return;
             if (activeLoop == null) return;
             // 走过 1 秒（循环片本身不到 2 秒的话走过一半）才撤；这期间被「暂停」了，画面出来了就撤（暂停时进度不会再走）
             double need = activeLoop.NaturalDuration.HasTimeSpan ? Math.Min(1.0, activeLoop.NaturalDuration.TimeSpan.TotalSeconds / 2) : 1.0;
@@ -1851,11 +1851,14 @@ namespace ClaudeBootAnimation
         {
             if (phase != Phase.Revealed || isStatic) return;
             int active = autoWhy & ~autoMuted;
-            bool want = userPaused || active != 0;
+            // 时机保护（窗口可见时）：
+            //   自动暂停：开屏还没走完、还没出第一帧、静态图还没交接完、正在重建 / 接缝时先不暂停，等稳了再按最新原因停；
+            //   手动暂停：还没出第一帧、静态图还没交接完时也先让播放器跑出画面再停，免得把静态图或全透明卡死。
+            // 窗口隐藏（hidden）时不受首帧 / 静态交接限制，立刻停掉省电；恢复可见后交接未完成会自动先放出来完成交接，再按最新原因停
+            bool handoffPending = !hidden && (waitFrame || stillLeaving);
+            bool autoDefer = !introGone || retiring != null || swapFrom != null || handoffPending;
+            bool want = (userPaused && !handoffPending) || (active != 0 && !autoDefer);
             if (want == paused) return;
-            // 自动暂停的时机保护：开屏还没走完、还没出第一帧、静态图还没交接完（窗口可见时）、正在重建 / 接缝时旧播放器还在放、暂停管不到它，等下一秒再说。
-            // 等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后。自动接着放、用户手动操作都不挡
-            if (want && !byUser && (!introGone || waitFrame || (stillLeaving && !hidden) || retiring != null || swapFrom != null)) return;
             if (want)
             {
                 if (swapFrom != null) FinishSwap();   // 正在接缝：先接完
@@ -1871,8 +1874,9 @@ namespace ClaudeBootAnimation
                 else if (activeLoop != null) activeLoop.Play();
                 lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1; // 卡住检测从现在重新算
             }
+            bool manual = byUser || (want && userPaused);
             Log.W((want ? "暂停循环背景" : "继续播放循环背景")
-                + (byUser ? "（手动）" : want ? "（自动：" + AutoWhyText(active) + "）" : "（自动）"));
+                + (manual ? "（手动）" : want ? "（自动：" + AutoWhyText(active) + "）" : "（自动）"));
             if (want) UpdateStatic(0.5); // 开着静态背景、开屏尾巴还没放完就暂停：等不到放完，直接定格到最后一帧
         }
 
