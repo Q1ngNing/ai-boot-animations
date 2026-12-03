@@ -274,6 +274,7 @@ namespace AntigravityBootAnimation
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
         [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
+        [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr h, out uint key, out byte alpha, out uint flags);
         public delegate void WinEventProc(IntPtr hook, uint ev, IntPtr h, int idObject, int idChild, uint thread, uint time);
         [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint evMin, uint evMax, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
         [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hook);
@@ -281,6 +282,8 @@ namespace AntigravityBootAnimation
         [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
         [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int v);
         [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+        public delegate bool MonitorEnumProc(IntPtr mon, IntPtr dc, IntPtr rect, IntPtr data);
+        [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorEnumProc cb, IntPtr data);
         [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public int dwFlags; }
         [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr mon, ref MONITORINFO mi);
 
@@ -309,6 +312,19 @@ namespace AntigravityBootAnimation
             if (!GetMonitorInfo(mon, ref mi)) return false;
             r = mi.rcMonitor; return true;
         }
+        // 多屏幕可视整合
+        public static bool AllMonitorRects(List<RECT> rects)
+        {
+            bool ok = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate (IntPtr mon, IntPtr dc, IntPtr rect, IntPtr data)
+            {
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                if (!GetMonitorInfo(mon, ref mi)) return false;
+                if (mi.rcMonitor.Right > mi.rcMonitor.Left && mi.rcMonitor.Bottom > mi.rcMonitor.Top)
+                    rects.Add(mi.rcMonitor);
+                return true;
+            }, IntPtr.Zero);
+            return ok && rects.Count > 0;
+        }
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
         [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
         [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
@@ -329,6 +345,8 @@ namespace AntigravityBootAnimation
         public const int GWL_EXSTYLE = -20, GWLP_HWNDPARENT = -8;
         public const long WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_LAYERED = 0x80000, WS_EX_NOACTIVATE = 0x8000000, WS_EX_APPWINDOW = 0x40000;
         public const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOZORDER = 4, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40, SWP_NOOWNERZORDER = 0x200;
+        // GW_HWNDPREV
+        // 传给GetWindow，获取当前窗口上方的
         public const uint LWA_ALPHA = 2, GW_OWNER = 4, GW_HWNDPREV = 3;
         public const long WS_EX_TOPMOST = 0x8;
         [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
@@ -369,6 +387,22 @@ namespace AntigravityBootAnimation
         }
 
         public static long GetLong(IntPtr h, int i) { return IntPtr.Size == 8 ? GetWindowLongPtr64(h, i).ToInt64() : GetWindowLong32(h, i); }
+        // 判断一个窗口是否为全透明
+        // 目前没想好如何判断部分穿透的窗口
+        public static bool FullyTransparent(IntPtr h)
+        {
+            long ex = GetLong(h, GWL_EXSTYLE);
+            if ((ex & WS_EX_LAYERED) == 0) return false;
+            // 分层 + 鼠标穿透（WS_EX_TRANSPARENT）的窗口当作透明：透明壁纸、桌面挂件这类铺满全屏的
+            // 装饰浮层（如 ChatGPT-Sun-Wallpaper，ex=0x080800A0），算成遮挡会让动画一开就停、永远不放
+            if ((ex & WS_EX_TRANSPARENT) != 0) return true;
+            // 这里内联了在我电脑上编译失败
+            uint key, flags;
+            byte alpha;
+            return GetLayeredWindowAttributes(h, out key, out alpha, out flags)
+                && (flags & LWA_ALPHA) != 0
+                && alpha == 0;
+        }
         public static void SetLong(IntPtr h, int i, long v)
         {
             if (IntPtr.Size == 8) SetWindowLongPtr64(h, i, new IntPtr(v)); else SetWindowLong32(h, i, (int)v);
@@ -784,13 +818,13 @@ namespace AntigravityBootAnimation
         /// 现在是不是要掐时间：开屏、渐变、接缝、交接快到点、重建中——这些时候定时器跑快档
         bool Busy()
         {
-            if (!introGone || alphaDur >= 0 || volDur >= 0 || swapFrom != null || handTo != null || retiring != null || pendingAt > 0 || waitFrame) return true;
-            if (overlapLoop && activeLoop != null && !paused && activeLoop.NaturalDuration.HasTimeSpan)
+            if (!introGone || alphaDur >= 0 || volDur >= 0 || swapFrom != null || handTo != null || retiring != null || (pendingAt > 0 && !paused && !hidden) || waitFrame) return true;
+            if (overlapLoop && activeLoop != null && !paused && !hidden && activeLoop.NaturalDuration.HasTimeSpan)
             {
                 double half = activeLoop.NaturalDuration.TimeSpan.TotalSeconds / 2, pos = activeLoop.Position.TotalSeconds;
                 if (pos >= half - handLead - 0.3) return true;
             }
-            if (!overlapLoop && activeLoop != null && activeLoop.NaturalDuration.HasTimeSpan
+            if (!overlapLoop && activeLoop != null && !paused && !hidden && activeLoop.NaturalDuration.HasTimeSpan
                 && activeLoop.Position.TotalSeconds >= activeLoop.NaturalDuration.TimeSpan.TotalSeconds - 0.3) return true;
             return Dev.LoopCutSec > 0;
         }
@@ -1200,9 +1234,17 @@ namespace AntigravityBootAnimation
             CheckSwap();
             CheckHandoff();
             long now = clock.ElapsedMilliseconds;
+            // 一个小型计时器，每过1000ms检查一次，防止检查太频繁
+            if (now >= nextCheckCoverTime)
+            {
+                nextCheckCoverTime = now + 1000;
+                CheckCover();
+            }
             CheckRetire(now);
             DevHooks(now);
             CheckIdle(now);
+            if (StartPaused && phase == Phase.Revealed && introGone && !waitFrame) { StartPaused = false; Log.W("切换显卡前是手动暂停：恢复成手动暂停"); SetPaused(true); }
+            ApplyPause(false); // 两种原因都登记完再统一决定停不停；被时机保护推迟的自动暂停也在这里尽快补上
             if (pendingAt > 0 && now >= pendingAt && !hidden && !paused && phase == Phase.Revealed && introGone) // 暂停时先不重建，继续播放后再补
             {
                 pendingAt = RebuildLoops(pendingWhy) ? 0 : now + 1000; // 被退避挡住就过一秒再问
@@ -1250,12 +1292,14 @@ namespace AntigravityBootAnimation
             bool vis = Native.IsWindowVisible(Target.Hwnd) && !Native.IsIconic(Target.Hwnd) && !Native.Cloaked(Target.Hwnd);
             if (!vis)
             {
-                if (!hidden) { hidden = true; ShowAll(false); }
+                if (!hidden) { hidden = true; ShowAll(false); SetAutoReason(AutoHidden, true, "目标窗口看不见了（最小化 / 藏到托盘 / 在别的桌面），循环背景跟着停"); } // 停不停由 Tick 里的 ApplyPause 统一决定
                 return;
             }
             if (hidden)
             {
                 hidden = false; ShowAll(true); force = true;
+                SetAutoReason(AutoHidden, false, "目标窗口又看得见了");
+                nextCheckCoverTime = 0; // 这一轮就重量遮挡：露出来但其实被盖着时，不先放一下再停
                 // 循环背景阶段：先透明再 0.35 秒淡回去，盖住 Claude 还原动画和视频层刚恢复时的那一下
                 if (phase == Phase.Revealed && alphaDur < 0) { SetAlpha(0); RampAlpha(config.ResidualAlpha, 0.35, null); }
             }
@@ -1334,6 +1378,73 @@ namespace AntigravityBootAnimation
                 && (Native.GetLong(Target.Hwnd, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) == 0) prev = IntPtr.Zero;
             // 插到 prev 后面 = 紧贴在目标窗口上面；prev 为 0 时就是 HWND_TOP。不带 NOOWNERZORDER 的话目标窗口会被一起拽上来
             Native.SetWindowPos(overlayH, prev, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER);
+        }
+
+        // 覆盖检查计时器时间，每次触发就+1000ms，等时间匹配
+        long nextCheckCoverTime;
+
+        /// 每秒估算浮层被更上层窗口盖住的面积；多个窗口重叠的部分只算一次
+        void CheckCover()
+        {
+            // overlay隐藏 || overlay未识别到 || 未进入循环动画
+            // 开屏动画不会进行暂停检测，只会检测循环
+            if (hidden || overlayH == IntPtr.Zero || phase != Phase.Revealed || !introGone) return;
+            // 保存当前overlay的位置和大小
+            Native.RECT box;
+            // 如果读取失败或者读取数值有问题就退出
+            if (!Native.Bounds(overlayH, out box) || box.Right <= box.Left || box.Bottom <= box.Top) return;
+            // 获取所有显示屏并加入
+            var monitors = new List<Native.RECT>();
+            if (!Native.AllMonitorRects(monitors)) return;
+
+            // 从整个浮层开始，只保留各显示器内的区域；屏幕外和多屏之间的空隙都算不可见
+            using (var visible = new SD.Region(new SD.Rectangle(box.Left, box.Top, box.Right - box.Left, box.Bottom - box.Top)))
+            {
+                using (var screenArea = new SD.Region())
+                {
+                    screenArea.MakeEmpty();
+                    foreach (var screen in monitors)
+                        screenArea.Union(new SD.Rectangle(screen.Left, screen.Top, screen.Right - screen.Left, screen.Bottom - screen.Top));
+                    visible.Intersect(screenArea);
+                }
+                // 已检查的窗口
+                var seen = new HashSet<IntPtr>();
+                // 获取overlay上方的窗口，用GW_HWNDPREV
+                IntPtr h = Native.GetWindow(overlayH, Native.GW_HWNDPREV);
+                while (h != IntPtr.Zero && seen.Add(h))
+                {
+                    // 窗口可见 && 不是最小化 && 未被隐藏 && 不是整窗全透明
+                    if (Native.IsWindowVisible(h) && !Native.IsIconic(h) && !Native.Cloaked(h) && !Native.FullyTransparent(h))
+                    {
+                        // 获取符合条件的窗口，取窗口和overlay重叠区域，从visible扣了
+                        Native.RECT r;
+                        if (Native.Bounds(h, out r))
+                        {
+                            int left = Math.Max(box.Left, r.Left), top = Math.Max(box.Top, r.Top);
+                            int right = Math.Min(box.Right, r.Right), bottom = Math.Min(box.Bottom, r.Bottom);
+                            if (right > left && bottom > top)
+                                visible.Exclude(new SD.Rectangle(left, top, right - left, bottom - top));
+                        }
+                    }
+                    // 取下一个窗口
+                    h = Native.GetWindow(h, Native.GW_HWNDPREV);
+                }
+
+                // overlay可视面积，将剩余的部分累加
+                double remaining = 0;
+                // 将最后剩余的内容切成多个矩形，计算面积并相加
+                using (var transform = new SD.Drawing2D.Matrix())
+                    foreach (var r in visible.GetRegionScans(transform)) remaining += r.Width * r.Height;
+                // 剩余的部分小于10%，也就是遮住90%以上
+                bool covered = remaining <= (double)(box.Right - box.Left) * (box.Bottom - box.Top) * 0.1;
+                // 这里只登记「被遮挡」这个原因；停不停、什么时候接着放由 ApplyPause 统一决定（用户手动的优先）
+                SetAutoReason(AutoCovered, covered, covered ? "浮层被上层窗口盖住九成以上" : "浮层露出来了");
+                // 已暂停时可能刚切到新播放器，每秒重新确认它也停住了。
+                // 只在真的停着时才补：用户手动点了「继续」时，盖着也照样放
+                if (paused)
+                    foreach (var m in new[] { intro, loopA, loopB })
+                        if (m != null) { try { m.Pause(); } catch { } }
+            }
         }
 
         /// 分层（整窗半透明）+ 不出现在任务栏 + 不抢焦点；透出后再加点击穿透。被冲掉就补回来
@@ -1508,7 +1619,6 @@ namespace AntigravityBootAnimation
         // 循环背景只是装饰：没人操作够久就自动暂停（画面停在当前帧），播放器不放了系统才按电源设置熄屏；一碰键盘鼠标马上接着放。
         // 用户自己点的暂停不受影响，回来也不会被自动接着放
         public static int IdlePauseLeadSec = 15;   // 离「关显示器时间」还剩这么多秒没人操作就暂停；熄屏时间不到 1 分钟时改为过一半就暂停
-        bool idlePaused;
         long nextIdleCheckMs, nextPowerReadMs;
         int displayOffSec;
 
@@ -1518,37 +1628,78 @@ namespace AntigravityBootAnimation
             nextIdleCheckMs = now + 1000;
             if (now >= nextPowerReadMs) { displayOffSec = Native.DisplayOffAfterSec(); nextPowerReadMs = now + 60000; }
             long idle = Native.IdleMs();
-            if (idle < 0) return;
+            if (idle < 0) return;   // 读不到：不知道有没有人，原因保持原样
             long limit = displayOffSec >= 60 ? (displayOffSec - IdlePauseLeadSec) * 1000L : displayOffSec * 500L;
-            if (idlePaused)
-            {
-                if (!paused) { idlePaused = false; return; }                   // 被别的路子接着放了
-                if (displayOffSec > 0 && idle >= limit) return;                  // 还是没人
-                idlePaused = false;
-                Log.W(displayOffSec > 0 ? "有人操作了，自动接着放循环背景" : "关显示器改成了「从不」，自动接着放循环背景");
-                SetPaused(false);
-                return;
-            }
-            if (displayOffSec <= 0 || idle < limit || paused || phase != Phase.Revealed || !introGone || waitFrame) return;
-            // 正在重建 / 接缝时旧播放器还在放、暂停管不到它，等弄完下一秒再说。等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后
-            if (retiring != null || swapFrom != null) return;
-            Log.W("已 " + (idle / 1000) + " 秒没人操作（系统 " + displayOffSec + " 秒不操作关显示器），自动暂停循环背景，不挡熄屏");
-            SetPaused(true);
-            idlePaused = paused;
+            bool away = displayOffSec > 0 && idle >= limit;
+            SetAutoReason(AutoIdle, away, away ? "已 " + (idle / 1000) + " 秒没人操作（系统 " + displayOffSec + " 秒不操作关显示器），不挡熄屏"
+                                               : displayOffSec > 0 ? "有人操作了" : "关显示器改成了「从不」");
         }
 
         // ── 暂停循环背景：画面停在当前这一帧，背景照样盖着；再点继续 ──
-        bool paused;
-        public bool Paused { get { return paused && !idlePaused; } }
+        // 画面被遮挡足够部分时也暂停
+        // 暂停有两种来历，合起来算一个结果：
+        //   用户手动暂停（userPaused）：自动逻辑永远不替他接着放；
+        //   自动暂停原因（autoWhy）：没人操作（#7）、被上层窗口遮挡（#17），可以同时成立；任一成立就停，全部消失才自动接着放。
+        // 用户在自动暂停期间手动点「继续」：当时成立的原因记进 autoMuted 先不管，等这个原因消失一次、再出现时才重新生效
+        // （比如先露出来再被盖住），不会再「点了继续一秒后又被停掉」。
+        // 托盘菜单只显示用户手动的暂停（Paused），自动暂停不显示
+        const int AutoIdle = 1, AutoCovered = 2, AutoHidden = 4;   // AutoHidden：目标窗口最小化、藏到托盘、切到别的桌面，浮层跟着藏起来的时候
+        bool paused;        // 播放器现在实际停着没有
+        bool userPaused;
+        public bool StartPaused;   // 切换显卡重启前用户是手动暂停：出了第一帧后恢复成手动暂停
+        int autoWhy, autoMuted;
+        public bool Paused { get { return userPaused; } }
+
+        /// 用户在托盘菜单里点「暂停 / 继续」
         public void SetPaused(bool p)
         {
-            if (idlePaused) { idlePaused = false; if (p == paused) return; } // 自动暂停时用户在菜单里点了「暂停」：转成用户自己的暂停，回来也不自动接着放
-            if (phase != Phase.Revealed || p == paused) return;
-            if (p)
+            if (phase != Phase.Revealed) return;
+            if (p && paused && !userPaused) Log.W("自动暂停期间用户点了暂停：转成手动暂停，之后不会自动接着放");
+            userPaused = p;
+            if (!p) CheckCover(); // 先重新量一次遮挡：刚被盖住、每秒检查还没轮到时，也算在这次「继续」里，不会下一秒又被停掉
+            int active = autoWhy & ~autoMuted;
+            if (!p && active != 0)
+            {
+                Log.W("用户手动继续：" + AutoWhyText(active) + "这个原因先不管，等它消失后再出现才重新自动暂停");
+                autoMuted |= active & ~AutoHidden;   // 「窗口看不见」不让手动继续压掉：看不见时在后台放也白放
+            }
+            ApplyPause(true);
+        }
+
+        /// 自动暂停原因成立 / 消失；CheckIdle、CheckCover 每秒各调一次。读不到情况时调用方不要调，原因保持原样。
+        /// 这里只登记，停不停由 Tick 里随后的 ApplyPause 统一决定（同一轮一个原因消失、另一个出现时不会先放一下再停）
+        void SetAutoReason(int why, bool on, string log)
+        {
+            bool was = (autoWhy & why) != 0;
+            if (on) autoWhy |= why;
+            else { autoWhy &= ~why; autoMuted &= ~why; }   // 原因消失：用户对它点过的「继续」也作废，下次再出现照常暂停
+            if (on != was) Log.W(log);
+        }
+
+        static string AutoWhyText(int why)
+        {
+            var parts = new List<string>();
+            if ((why & AutoIdle) != 0) parts.Add("没人操作");
+            if ((why & AutoCovered) != 0) parts.Add("被遮挡");
+            if ((why & AutoHidden) != 0) parts.Add("窗口看不见");
+            return string.Join("、", parts.ToArray());
+        }
+
+        /// 按「手动暂停 + 自动原因」算出该不该停，跟现在不一样才动播放器
+        void ApplyPause(bool byUser)
+        {
+            if (phase != Phase.Revealed) return;
+            int active = autoWhy & ~autoMuted;
+            bool want = userPaused || active != 0;
+            if (want == paused) return;
+            // 自动暂停的时机保护：开屏还没走完、还没出第一帧、正在重建 / 接缝时旧播放器还在放、暂停管不到它，等下一秒再说。
+            // 等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后。自动接着放、用户手动操作都不挡
+            if (want && !byUser && (!introGone || waitFrame || retiring != null || swapFrom != null)) return;
+            if (want)
             {
                 if (swapFrom != null) FinishSwap();   // 正在接缝：先接完
                 if (handTo != null) { handTo.Pause(); handTo.Position = TimeSpan.Zero; handFrom = null; handTo = null; } // 正在重叠交接：新的退回待命
-                foreach (var m in new[] { intro, loopA, loopB })
+                foreach (var m in new[] { intro, loopA, loopB, retiring }) // retiring：重建时还盖在最上面的旧画面（只有手动暂停会赶上它，自动暂停等重建完）
                     if (m != null) { try { m.Pause(); } catch { } }
                 paused = true;
             }
@@ -1559,7 +1710,8 @@ namespace AntigravityBootAnimation
                 else if (activeLoop != null) activeLoop.Play();
                 lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1; // 卡住检测从现在重新算
             }
-            Log.W(p ? "暂停循环背景" : "继续播放循环背景");
+            Log.W((want ? "暂停循环背景" : "继续播放循环背景")
+                + (byUser ? "（手动）" : want ? "（自动：" + AutoWhyText(active) + "）" : "（自动）"));
         }
 
         /// 测试用：把 Antigravity 窗口那块屏幕截下来
@@ -1749,7 +1901,7 @@ namespace AntigravityBootAnimation
             // 开机时 Antigravity 已经开着：不补播
             var t0 = Finder.Find();
             if (t0.Valid && !testMode) seenPids.Add(t0.Pid);
-            if (t0.Valid && !testMode && Has("--resume-loop")) Start(t0, false); // 切换显卡重启前正在放：接着放循环背景
+            if (t0.Valid && !testMode && Has("--resume-loop")) { Start(t0, false); if (show != null && Has("--paused")) show.StartPaused = true; } // 切换显卡重启前正在放：接着放循环背景
 
             watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
             watch.Tick += delegate { Watch(); };
@@ -1864,7 +2016,7 @@ namespace AntigravityBootAnimation
             if (r != MessageBoxResult.OK) { if (settings != null) settings.Refresh(); return; }
             if (!GpuPref.Set(pref)) { MessageBox.Show("没改成，详情见日志。", "切换渲染显卡"); return; }
             bool resume = show != null && show.Playing;
-            string a = "--restart-after " + Process.GetCurrentProcess().Id + (resume ? " --resume-loop" : "") + (settings != null && settings.IsVisible ? " --settings" : "");
+            string a = "--restart-after " + Process.GetCurrentProcess().Id + (resume ? " --resume-loop" + (show.Paused ? " --paused" : "") : "") + (settings != null && settings.IsVisible ? " --settings" : "");
             try
             {
                 Process.Start(new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, a) { UseShellExecute = false });
