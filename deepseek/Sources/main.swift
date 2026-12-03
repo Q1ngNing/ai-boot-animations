@@ -113,6 +113,7 @@ struct TargetWindow {
     /// 最上面那个压着主窗口的同 App 小窗的窗口号，以及浮层此刻是不是排在它上面（sheet 挂在主窗口上，排在主窗口上方会连 sheet 一起盖住）
     let ownDialogNumber: Int?
     let overlayAboveDialog: Bool
+    let overlayFrame: NSRect?   // 浮层在同一份窗口列表里的位置（Cocoa 坐标）；和目标窗口从同一份列表取，切桌面滑动中才不会各取到不同的一帧
 }
 
 /// preferred：上次跟随的窗口号。它还在屏上就继续跟它，不因为弹出更大的同 App 窗口（选文件面板等）就换目标
@@ -180,11 +181,17 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, preferred: Int? = n
     }
     if allowSwitch, let frontMain { return findTargetWindow(pid: pid, overlayNumber: overlayNumber, preferred: frontMain, allowSwitch: false) }   // 只换一次，不来回递归
     // CG 坐标原点在主屏左上角，Cocoa 在主屏左下角
-    let y = primary.frame.height - r.origin.y - r.height
-    return TargetWindow(number: num, cocoaFrame: NSRect(x: r.origin.x, y: y, width: r.width, height: r.height),
+    func cocoa(_ r: CGRect) -> NSRect { NSRect(x: r.origin.x, y: primary.frame.height - r.origin.y - r.height, width: r.width, height: r.height) }
+    var overlayFrame: NSRect?
+    if let overlayNumber, let w = list.first(where: { ($0[kCGWindowNumber as String] as? Int) == overlayNumber }),
+       let b = w[kCGWindowBounds as String] as? [String: CGFloat] {
+        overlayFrame = cocoa(CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0))
+    }
+    return TargetWindow(number: num, cocoaFrame: cocoa(r),
                         coveredByOtherApp: covered, fullyCovered: fullyCovered,
                         overlayNeedsOrdering: !overlayAboveTarget || coveringWindowBelowOverlay,
-                        ownDialogAbove: ownDialog, ownDialogNumber: dialogNumber, overlayAboveDialog: overlayAboveDialog)
+                        ownDialogAbove: ownDialog, ownDialogNumber: dialogNumber, overlayAboveDialog: overlayAboveDialog,
+                        overlayFrame: overlayFrame)
 }
 
 // MARK: - 把开屏和循环拼成一条时间线，放到末尾后跳回循环开始处
@@ -353,6 +360,7 @@ final class Show {
     private var mouseMonitor: Any?
     private var dragTrackingUntil: TimeInterval = 0
     private static let dragReleaseGrace: TimeInterval = 0.06
+    private static let offListSlideLimit: TimeInterval = 1   // 切桌面的滑动不到 1 秒；浮层不在窗口列表里超过这么久就不再当成切桌面
     private var sleeping = false
     var inLoopAudio = false
     var endObserver: NSObjectProtocol?
@@ -364,6 +372,10 @@ final class Show {
     var lastFrame = NSRect.zero
     var sysAnim = false          // 窗口在做系统动画（最小化、还原、缩放、分屏）时浮层先藏起来
     var stableSince = Date()
+    enum SpaceState { case none, sliding, away }
+    var spaceState = SpaceState.none   // 浮层正跟着桌面一起滑（sliding），或 DeepSeek Harness 已经随桌面滑走、浮层留在它的桌面上（away）
+    var offListSince: TimeInterval?   // 目标窗口开始被挪动、浮层又不在窗口列表里的起始时间
+    var lastCoveredByOther = false   // 上一次跟随时目标窗口是否被别的 App 压着（切桌面期间拿不到新的窗口列表，用它决定层级）
     private(set) var paused = false   // 菜单「暂停循环背景」：画面停在当前这一帧，背景照样盖着
 
     init(pid: pid_t, target: TargetWindow, config: Config, withIntro: Bool,
@@ -490,9 +502,14 @@ final class Show {
             // 别的 App 到前台：它的窗口可能马上盖到 DeepSeek Harness 上，窗口列表要晚几十毫秒才反映出来，先立刻降回普通层级，免得浮层压在它上面
             if let self, let app, app.processIdentifier != self.pid, app.processIdentifier != getpid() {
                 self.lastOtherActivation = Date()
-                if self.overlay.level != .normal {
+                // 切桌面时（正跟着桌面滑，或浮层不在当前桌面）不降层级：别的 App 的窗口在另一个桌面上，盖不到浮层；
+                // 降了又不能重新排序（会把浮层带到新桌面），滑回来时浮层会掉到目标窗口下面，整段滑动看不到背景
+                if self.overlay.level != .normal && self.spaceState == .none && self.overlay.isOnActiveSpace {
                     for w in [self.overlay, self.subWin, self.skipWin] { w.level = .normal }
-                    if self.lastTarget >= 0 { self.overlay.order(.above, relativeTo: self.lastTarget) }
+                    // 切桌面时别的 App 会在新桌面上到前台，这时浮层不在当前桌面，重新排序会把它带到新桌面上
+                    if self.lastTarget >= 0 && self.spaceState == .none && self.overlay.isOnActiveSpace {
+                        self.overlay.order(.above, relativeTo: self.lastTarget)
+                    }
                 }
             }
             self?.refreshTracking()
@@ -534,12 +551,31 @@ final class Show {
         lastFrame = frame
     }
 
+    /// 切桌面那一刻，新桌面上的 App 可能已经到前台、把浮层降成了普通层级（那时 isOnActiveSpace 可能还没更新）。
+    /// 进入切桌面状态后恢复成浮动层级：只改层级、不重新排序，不会被带到别的桌面，滑回来时也压得住目标窗口。
+    /// 目标窗口原本就被别的 App 压着时保持普通层级，免得切回来时盖住那个 App。
+    private func keepFloatingWhileSwitchingSpace() {
+        guard !lastCoveredByOther, overlay.level != .floating else { return }
+        for w in [overlay, subWin, skipWin] { w.level = .floating }
+    }
+
     /// 跟着 DeepSeek Harness 窗口移动/缩放，并保持正好压在它上面（不会盖到别的 App 的窗口）
     private func follow() -> TimeInterval {
         guard let t = findTargetWindow(pid: pid, overlayNumber: overlay.windowNumber,
                                        preferred: lastTarget >= 0 ? lastTarget : nil) else {
-            if overlay.isVisible { overlay.orderOut(nil) }
-            sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
+            // 刚才正跟着桌面滑，或浮层不在当前桌面 = 用户切到别的桌面了：浮层留在 DeepSeek Harness 那个桌面上，切回来时跟着桌面一起滑进来，不用等。
+            // 滑走的那一刻 isOnActiveSpace 可能还没更新，不能单靠它
+            // 已经回到浮层所在的桌面、看得到浮层，却还是找不到目标窗口 = 窗口在别的桌面时被关掉了，照下面藏起来
+            let backWithoutTarget = spaceState == .away && overlay.isOnActiveSpace && overlay.occlusionState.contains(.visible)
+            if overlay.isVisible && !backWithoutTarget && (spaceState != .none || !overlay.isOnActiveSpace) {
+                if spaceState != .away { spaceState = .away; log("DeepSeek Harness 在别的桌面，浮层留在它的桌面上") }
+                keepFloatingWhileSwitchingSpace()
+                offListSince = nil
+            } else {
+                if backWithoutTarget { spaceState = .none; log("回到桌面后找不到目标窗口，浮层藏起来") }
+                if overlay.isVisible { overlay.orderOut(nil) }
+                sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
+            }
             hiddenForDialog = false; lastDialogKey = ""   // 目标离屏：对话框状态清掉，回来时重新判断
             if NSRunningApplication(processIdentifier: pid) == nil { finish(fast: true) }
             return 0.1   // 最小化时也 0.1 秒查一次：1 秒的话从 Dock 还原后背景要多等将近 1 秒才回来
@@ -551,6 +587,29 @@ final class Show {
             dragTrackingUntil = now + Self.dragReleaseGrace
         }
         let trackingDrag = now <= dragTrackingUntil
+        // 大小没变、没在拖动，而且浮层被挪离了 place() 放的位置、挪的距离和 DeepSeek Harness 窗口一样 = 系统正在平移整个桌面（切桌面，含滑到一半停住）：
+        // 浮层和 DeepSeek Harness 窗口会被一起平移，不藏也不动它；滑动中回报的位置不能拿来 place，否则会被移两次。
+        // 浮层明明显示着、却不在屏幕上的窗口列表里 = 它所在的桌面已经滑出画面，DeepSeek Harness 窗口这时还可能以偏移一整屏的位置留在列表里，一样当成切桌面。
+        // 两边挪得不一样多（例如拔掉外接显示器、改分辨率，系统各自挪窗口）就不是切桌面，照下面原本的做法藏起来、停稳再贴回去
+        let movedWithDesktop: Bool
+        if let o = t.overlayFrame {
+            offListSince = nil
+            movedWithDesktop = (abs(o.minX - lastFrame.minX) >= 1 || abs(o.minY - lastFrame.minY) >= 1)
+                && abs(o.minX - t.cocoaFrame.minX) < 1 && abs(o.minY - t.cocoaFrame.minY) < 1
+        } else {
+            // 从窗口开始被挪动算起，超过 offListSlideLimit 还不在列表里就不是切桌面（例如拔掉外接显示器后窗口停在新位置），照下面藏起来、停稳再贴回去
+            if !frameChanged { offListSince = nil } else if offListSince == nil { offListSince = now }
+            movedWithDesktop = now - (offListSince ?? now) < Self.offListSlideLimit
+        }
+        if frameChanged && !sysAnim && overlay.isVisible && !trackingDrag
+            && abs(t.cocoaFrame.width - lastFrame.width) < 1 && abs(t.cocoaFrame.height - lastFrame.height) < 1
+            && movedWithDesktop {
+            if spaceState != .sliding { spaceState = .sliding; log("切桌面：浮层跟着桌面一起平移，不藏也不动它") }
+            keepFloatingWhileSwitchingSpace()
+            return 0.1
+        }
+        let wasFollowingSpace = spaceState != .none
+        spaceState = .none
         if frameChanged {
             // 最小化、分屏等系统动画期间先隐藏浮层，拖动结束的最后几帧继续跟随。
             if !trackingDrag && !sysAnim && overlay.isVisible { log("窗口在做系统动画，浮层先藏起来"); sysAnim = true }
@@ -564,13 +623,15 @@ final class Show {
             log("窗口停稳，浮层回来")
         }
         place(t)
-        if overlay.isVisible && !overlay.isOnActiveSpace { overlay.orderOut(nil) }   // 目标窗口被挪到别的桌面：重新显示一次，浮层才会跟过去
+        // 目标窗口被挪到别的桌面：重新显示一次，浮层才会跟过去。刚跟着桌面滑回来时 isOnActiveSpace 可能还没更新，不能当成被挪走
+        if !wasFollowingSpace && overlay.isVisible && !overlay.isOnActiveSpace { overlay.orderOut(nil) }
         // DeepSeek Harness 窗口没被别的 App 压着（不管 DeepSeek Harness 在不在前台）：浮层放到浮动层级，点 DeepSeek Harness 时它把自己窗口提上来也盖不过浮层
         //   （以前只在 DeepSeek Harness 在前台时才升，别的 App 最小化后再点 DeepSeek Harness，DeepSeek Harness 会先盖过浮层一两帧，看着就是闪黑）
         // 被别的 App 压着：降回普通层级，紧贴在 DeepSeek Harness 窗口上方，不会盖住别的 App（这种情况点 DeepSeek Harness 仍可能轻微闪一下：DeepSeek Harness 提窗口比外部程序快，抢不过）
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
         // 别的 App 刚到前台的 0.3 秒内先不升（它的窗口可能正要盖上来，窗口列表还没反映）；DeepSeek Harness 自己在前台不受限
         let otherJustActivated = frontPID != pid && Date().timeIntervalSince(lastOtherActivation) < 0.3
+        lastCoveredByOther = t.coveredByOtherApp
         // App 自己弹出选文件面板、对话框时也降回普通层级、紧贴主窗口上方，让这些小窗露在浮层上面；关掉后恢复
         let dialogKey = t.ownDialogAbove ? "\(t.number)/\(t.ownDialogNumber ?? -1)" : ""
         if dialogKey != lastDialogKey {
