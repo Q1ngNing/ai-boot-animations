@@ -19,6 +19,11 @@ func runRestoreTests() throws {
     let manual = try image(dir.appendingPathComponent("manual.jpg"))
     let saver = try Store.choice("screen-saver", ["module": ["relative": Store.saver.absoluteString]])
     let userSaver = try Store.choice("screen-saver", ["module": ["relative": "file:///User.saver"]])
+    let defaultSaver = try Store.choice("default", [:])
+    func legacySaver(_ name: String) throws -> Choices {
+        let url = Store.library.appendingPathComponent("Screen Savers/\(name).saver")
+        return try Store.choice("screen-saver", ["module": ["relative": url.absoluteString]])
+    }
     func section(_ list: Choices, _ stamp: Int = 1) -> Plist {
         ["Content": ["Choices": list, "Shuffle": false], "LastSet": stamp]
     }
@@ -26,7 +31,7 @@ func runRestoreTests() throws {
         ["AllSpacesAndDisplays": global, "SystemDefault": template]
     }
     func run(_ root: Plist, _ backups: Plist = [:], actions: [Kind: Store.Action] = both,
-             uninstall: Bool = true, concurrent: Plist? = nil, onReload: ((URL) throws -> Void)? = nil) throws
+             uninstall: Bool = true, concurrent: Plist? = nil, failDock: Bool = false, onReload: ((URL) throws -> Void)? = nil) throws
         -> (root: Plist, records: Plist, reloads: [String], saves: Int, error: String?) {
         let snapshot = try Store.encode(root)
         try (concurrent.map(Store.encode) ?? snapshot).write(to: url)
@@ -35,6 +40,7 @@ func runRestoreTests() throws {
             try Store.updateIndex(actions, uninstalling: uninstall, before: snapshot, at: url, backups: backups,
                                   save: { records = $0; saves += 1 }, reload: { process in
                 reloads.append(process)
+                if failDock && process == "Dock" { throw Problem("模拟 Dock 已退出") }
                 if reloads.count == 1 { try onReload?(url) }
             })
         } catch { failure = error.localizedDescription }
@@ -61,9 +67,51 @@ func runRestoreTests() throws {
             try check(retry.error == nil && retry.saves == 0 && retry.reloads.isEmpty, "重复卸载核对产生了写入")
         }
     }
+    test("Dock 重载失败不影响恢复和清备份") {
+        let records = [desktop: try Store.encode(section(original, 3)), idle: try Store.encode(userSaver)]
+        let r = try run(index(["Desktop": section(new), "Idle": section(saver)], ["Desktop": section(new, 7), "Idle": section(saver, 8)]),
+                        records, failDock: true)
+        try check(r.error == nil && r.records.isEmpty, "Dock 失败导致恢复报错或备份未清：\(r.error ?? "")")
+    }
     let clean = ["Desktop": section(manual), "Idle": section(userSaver)]
     let orphan = "/Displays/" + space + "/Desktop"
     let orphanRecord = [orphan: try Store.encode(original)]
+    test("旧版仅备份全局屏保，卸载恢复五个位置") {
+        let display = "43428D87-9924-441F-97F4-046254503A73"
+        func layout(_ list: Choices) -> Plist {
+            func node(_ stamp: Int) -> Plist { ["Idle": section(list, stamp), "Desktop": section(original)] }
+            return ["AllSpacesAndDisplays": node(0), "Displays": [display: node(1)],
+                    "Spaces": ["": ["Default": node(2), "Displays": [display: node(3)]],
+                               space: ["Default": node(4), "Displays": [display: node(5)]]],
+                    "SystemDefault": node(6)]
+        }
+        // previousIdleChoices 迁移后仅在全局 Idle 路径留下一份 Choices 备份。
+        let r = try run(layout(legacySaver("壁纸")), [idle: try Store.encode(defaultSaver)])
+        try check(r.error == nil && r.records.isEmpty && r.reloads == ["WallpaperAgent"] &&
+                  equal(r.root, layout(defaultSaver)), "五处局部屏保、全局屏保或模板未恢复为 default")
+    }
+    test("局部屏保备份优先，无效备份采用全局手选屏保") {
+        let display = try legacySaver("小克壁纸")
+        var root = index(clean, [:])
+        root["Displays"] = [space: ["Idle": section(display, 6)]]
+        let path = "/Displays/\(space)/Idle"
+        let saved = section(defaultSaver, 9)
+        for (backup, expected) in [(try Store.encode(saved), saved), (Data(), section(userSaver, 6))] {
+            let r = try run(root, [path: backup], actions: [.idle: .restore], uninstall: false)
+            try check(r.error == nil && r.records.isEmpty && equal(r.root["Displays"], [space: ["Idle": expected]]),
+                      "未按优先级恢复局部屏保或清理备份")
+        }
+    }
+    test("局部恢复拒绝无来源、混合屏保及无备份桌面") {
+        for (global, local, kind) in [(["Desktop": section(original)], section(saver), Kind.idle),
+                                      (clean, section(saver + userSaver), .idle), (clean, section(old), .desktop)] {
+            var root = index(global, [:])
+            root["Displays"] = [space: [kind.rawValue: local]]
+            let r = try run(root)
+            try check(r.error?.contains("/Displays/\(space)") == true && equal(r.root, root) &&
+                      r.saves == 0 && r.reloads.isEmpty, "不可恢复的位置被改写或卸载误通过")
+        }
+    }
     let folder = try Store.choice("image", ["type": "folder", "url": ["relative": Store.frames.appendingPathComponent("gemini.png").absoluteString]])
     for (name, template) in [
         ("混合轮播", ["Desktop": section(old + manual)]),

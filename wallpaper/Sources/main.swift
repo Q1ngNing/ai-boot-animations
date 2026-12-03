@@ -355,13 +355,17 @@ enum Store {
         guard var root = (try? decode(before)) as? Plist else { throw Problem(unsupported) }
         let positions = try entries(root)
         var expected = [String: (choices: Choices, kind: Kind)](), resolved = Set<String>(), failures = [String]()
-        var changed = Set<Kind>()
+        var changed = Set<Kind>(), needsSource = [String: Kind]()
+        func stage(_ next: Plist, at path: String, replacing section: Plist, kind: Kind) {
+            expected[path] = (choices(next)!, kind)
+            guard !(section as NSDictionary).isEqual(to: next) else { return }
+            put(next, at: path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)[...], in: &root)
+            changed.insert(kind)
+        }
         for kind in Kind.allCases {
             guard let action = actions[kind] else { continue }
-            let suffix = "/" + kind.rawValue
-            let visible = positions.filter { $0.key.hasSuffix(suffix) }
             if positions.isEmpty, case .apply = action { failures.append("\(kind.title)：\(unsupported)") }
-            for (path, section) in visible {
+            for (path, section) in positions where path.hasSuffix("/" + kind.rawValue) {
                 let mine = references(section, kind)
                 let backup = records[path]
                 if case .migrate = action, !mine { continue }
@@ -370,7 +374,8 @@ enum Store {
                     continue
                 }
                 if mine && !validBackup(backup, kind) {
-                    failures.append("\(path) 缺少可恢复的备份")
+                    if action.restoring && kind == .idle && path != globalIdle { needsSource[path] = kind }
+                    else { failures.append("\(path) 缺少可恢复的备份") }
                     continue
                 }
                 let next: Plist
@@ -397,30 +402,25 @@ enum Store {
                     }
                     next = replacing(section, with: target)
                 }
-                expected[path] = (choices(next)!, kind)
-                if !(section as NSDictionary).isEqual(to: next) {
-                    put(next, at: path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)[...], in: &root)
-                    changed.insert(kind)
-                }
+                stage(next, at: path, replacing: section, kind: kind)
             }
         }
-        // SystemDefault 没有历史备份。只在恢复时，借用普通位置恢复后的真实选择。
+        // 先完成逐位置恢复，再为无备份的模板和局部屏保选取来源。
         let restoring = actions.filter { $0.value.restoring }
-        if !restoring.isEmpty, let template = root["SystemDefault"] as? Plist,
-           restoring.keys.contains(where: { references(template, $0) }) {
+        if !restoring.isEmpty {
             let restored = try entries(root, includingSystemDefault: true)
-            var updated = template
             for kind in restoring.keys {
                 let path = "/SystemDefault/" + kind.rawValue
                 guard let section = restored[path], singleOwnedChoice(section, kind, inTemplate: true) else { continue }
-                guard let list = templateSource(kind, in: restored, resolved: resolved) else {
+                needsSource[path] = kind
+            }
+            for (path, kind) in needsSource {
+                guard let section = restored[path], let list = templateSource(kind, in: restored, resolved: resolved) else {
                     failures.append("\(path) 缺少可用的\(kind.title)恢复来源"); continue
                 }
-                updated[kind.rawValue] = replacing(section, with: list)
-                expected[path] = (list, kind)
-                changed.insert(kind)
+                stage(replacing(section, with: list), at: path, replacing: section, kind: kind)
+                if positions[path] != nil, records[path] != nil { resolved.insert(path) }
             }
-            root["SystemDefault"] = updated
         }
         if !changed.isEmpty {
             let out = try encode(root)
@@ -428,8 +428,10 @@ enum Store {
             try save(records)
             try out.write(to: url, options: .atomic)
             try reload("WallpaperAgent")
-            // macOS 26 浅色模式下 Dock 会沿用旧底图的菜单栏配色。
-            if #available(macOS 26, *), changed.contains(.desktop) { try reload("Dock") }
+            // macOS 26 浅色模式下 Dock 会沿用旧底图的菜单栏配色；只是配色刷新，失败（如关机时 Dock 已退出）不算恢复失败。
+            if #available(macOS 26, *), changed.contains(.desktop) {
+                do { try reload("Dock") } catch { fputs("Dock 重载失败（已忽略，只影响菜单栏配色）：\(error.localizedDescription)\n", stderr) }
+            }
         }
         guard let fresh = try decode(Data(contentsOf: url)) as? Plist else { throw Problem(unsupported) }
         func checkReferences(_ path: String, _ value: Any) {
