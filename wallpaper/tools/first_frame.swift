@@ -1,4 +1,4 @@
-// 提取视频第 0 秒首帧并保存为 PNG（不依赖 ffmpeg 等外部工具）
+// 提取视频第 0 秒首帧并保存为 PNG（优先使用系统解码器）
 // 用法：swift tools/first_frame.swift <输入.mp4> <输出.png>
 //
 // Copyright (C) 2026 wynneceles
@@ -26,10 +26,21 @@ generator.requestedTimeToleranceAfter = .zero
 
 let image: CGImage
 do {
-    image = try generator.copyCGImage(at: .zero, actualTime: nil)
+    image = try await generator.image(at: .zero).image
 } catch {
-    fputs("提取首帧失败（\(inputURL.path)）：\(error)\n", stderr)
-    exit(1)
+    fputs("系统解码失败，尝试 FFmpeg 软件解码：\(inputURL.lastPathComponent)\n", stderr)
+    let decoder = Process()
+    decoder.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    decoder.arguments = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-hwaccel", "none",
+                         "-i", inputURL.path, "-frames:v", "1", "-update", "1", outputURL.path]
+    do {
+        try decoder.run()
+        decoder.waitUntilExit()
+        exit(decoder.terminationStatus)
+    } catch {
+        fputs("提取首帧失败：\(error)\n", stderr)
+        exit(1)
+    }
 }
 
 guard let dest = CGImageDestinationCreateWithURL(outputURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {

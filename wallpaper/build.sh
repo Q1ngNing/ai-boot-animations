@@ -6,16 +6,11 @@ setopt pipefail
 cd "${0:A:h}"
 
 [[ -f VERSION ]] || { echo "错误：找不到 VERSION 文件" >&2; exit 1; }
-VERSION=$(tr -d '[:space:]' < VERSION)
+VERSION=$(<VERSION)
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
   echo "错误：VERSION 必须符合 数字.数字.数字 格式（当前：${VERSION:-空}）" >&2
   exit 1
 }
-
-command -v swiftc >/dev/null || { echo "错误：需要先装 Xcode 命令行工具：xcode-select --install" >&2; exit 1; }
-command -v lipo >/dev/null || { echo "错误：找不到 lipo" >&2; exit 1; }
-command -v codesign >/dev/null || { echo "错误：找不到 codesign" >&2; exit 1; }
-command -v plutil >/dev/null || { echo "错误：找不到 plutil" >&2; exit 1; }
 
 typeset -A VIDEOS=(
   claude   "../claude/assets/loop.mp4"
@@ -31,19 +26,20 @@ done
 MODCACHE="${SWIFT_MODULE_CACHE_PATH:-/tmp/swift-module-cache}"
 mkdir -p "$MODCACHE"
 
-TMPB=$(mktemp -d)
-STAGE_APP="build/AI Wallpaper.app.new.$$"
-STAGE_SAVER="build/AI Wallpaper.saver.new.$$"
-BAK_APP="build/AI Wallpaper.app.bak.$$"
-BAK_SAVER="build/AI Wallpaper.saver.bak.$$"
-
+# 同卷暂存。只在全部验证通过后交换整个 build 目录。
+TMPB=$(mktemp -d .build.XXXXXXXX)
 cleanup() {
-  rm -rf "$TMPB" "$STAGE_APP" "$STAGE_SAVER"
+  if [[ -e "$TMPB/previous" && ! -e build ]]; then
+    mv "$TMPB/previous" build || { echo "上次构建保留在 $TMPB/previous" >&2; return 1; }
+  fi
+  if [[ -f .build.lock && "$(<.build.lock)" -eq $$ ]]; then rm -f .build.lock; fi
+  rm -rf "$TMPB"
 }
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
-TMP_APP="$TMPB/AI Wallpaper.app"
-TMP_SAVER="$TMPB/AI Wallpaper.saver"
+TMP_APP="$TMPB/output/AI Wallpaper.app"
+TMP_SAVER="$TMPB/output/AI Wallpaper.saver"
 mkdir -p "$TMP_APP/Contents/MacOS" "$TMP_APP/Contents/Resources"
 mkdir -p "$TMP_SAVER/Contents/MacOS" "$TMP_SAVER/Contents/Resources"
 
@@ -82,95 +78,34 @@ done
 
 # 屏保默认放 Claude 循环段（App 启动或切换屏保动画时会自动同步）
 cp "${VIDEOS[claude]}" "$TMP_SAVER/Contents/Resources/loop.mp4"
+print -r -- claude > "$TMP_SAVER/Contents/Resources/animation.txt"
 [[ -s "$TMP_SAVER/Contents/Resources/loop.mp4" ]] || { echo "错误：复制屏保 loop.mp4 失败" >&2; exit 1; }
 
-cat > "$TMP_APP/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleName</key><string>AI Wallpaper</string>
-  <key>CFBundleDisplayName</key><string>AI Wallpaper</string>
-  <key>CFBundleIdentifier</key><string>io.github.celestewynne0506-pixel.ai-wallpaper</string>
-  <key>CFBundleExecutable</key><string>AIWallpaper</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>LSUIElement</key><true/>
-</dict></plist>
-PLIST
-
-cat > "$TMP_SAVER/Contents/Info.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>CFBundleName</key><string>AI Wallpaper</string>
-  <key>CFBundleDisplayName</key><string>AI Wallpaper</string>
-  <key>CFBundleIdentifier</key><string>io.github.celestewynne0506-pixel.ai-wallpaper.saver</string>
-  <key>CFBundleExecutable</key><string>AIWallpaperSaver</string>
-  <key>CFBundlePackageType</key><string>BNDL</string>
-  <key>CFBundleShortVersionString</key><string>$VERSION</string>
-  <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>NSPrincipalClass</key><string>AIWallpaperSaverView</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
-</dict></plist>
-PLIST
-
-plutil -lint "$TMP_APP/Contents/Info.plist" >/dev/null
-plutil -lint "$TMP_SAVER/Contents/Info.plist" >/dev/null
-
-# 签名并严格校验，不吞掉任何错误输出
-codesign --force --sign - "$TMP_APP"
-codesign --force --sign - "$TMP_SAVER"
-codesign --verify --deep --strict "$TMP_APP"
-codesign --verify --deep --strict "$TMP_SAVER"
-
-# 全部校验通过后，先拷到 build/ 旁边的暂存路径再成套替换，失败时还原旧产物
-mkdir -p build
-APP="build/AI Wallpaper.app"
-SAVER="build/AI Wallpaper.saver"
-ditto "$TMP_APP" "$STAGE_APP"
-ditto "$TMP_SAVER" "$STAGE_SAVER"
-codesign --verify --deep --strict "$STAGE_APP"
-codesign --verify --deep --strict "$STAGE_SAVER"
-
-HAD_OLD_APP=0
-HAD_OLD_SAVER=0
-SWAPPED_APP=0
-SWAPPED_SAVER=0
-
-rollback_build() {
-  if (( SWAPPED_SAVER == 1 )); then
-    rm -rf "$SAVER"
-    (( HAD_OLD_SAVER == 1 )) && [[ -d "$BAK_SAVER" ]] && mv "$BAK_SAVER" "$SAVER"
+domain=io.github.celestewynne0506-pixel.ai-wallpaper
+for bundle in "$TMP_APP" "$TMP_SAVER"; do
+  info="$bundle/Contents/Info.plist"
+  plutil -create xml1 "$info"
+  id=$domain; exe=AIWallpaper; kind=APPL
+  if [[ "$bundle" == "$TMP_SAVER" ]]; then
+    id="$domain.saver"; exe=AIWallpaperSaver; kind=BNDL
+    plutil -insert NSPrincipalClass -string AIWallpaperSaverView "$info"
+  else
+    plutil -insert LSUIElement -bool YES "$info"
+    plutil -insert AIWallpaperBackupVersion -integer 1 "$info"
   fi
-  if (( SWAPPED_APP == 1 )); then
-    rm -rf "$APP"
-    (( HAD_OLD_APP == 1 )) && [[ -d "$BAK_APP" ]] && mv "$BAK_APP" "$APP"
-  fi
-}
+  plutil -insert CFBundleName -string "AI Wallpaper" "$info"
+  plutil -insert CFBundleDisplayName -string "AI Wallpaper" "$info"
+  plutil -insert CFBundleIdentifier -string "$id" "$info"
+  plutil -insert CFBundleExecutable -string "$exe" "$info"
+  plutil -insert CFBundlePackageType -string "$kind" "$info"
+  plutil -insert CFBundleShortVersionString -string "$VERSION" "$info"
+  plutil -insert CFBundleVersion -string "$VERSION" "$info"
+  plutil -insert LSMinimumSystemVersion -string 13.0 "$info"
+  codesign --force --sign - "$bundle"
+  codesign --verify --deep --strict "$bundle"
+done
 
-fail_swap_build() {
-  rollback_build
-  echo "错误：$1，已还原旧产物" >&2
-  exit 1
-}
-
-if [[ -e "$APP" ]]; then
-  mv "$APP" "$BAK_APP" || fail_swap_build "备份旧 App 失败"
-  HAD_OLD_APP=1
-fi
-mv "$STAGE_APP" "$APP" || fail_swap_build "替换 App 失败"
-SWAPPED_APP=1
-
-if [[ -e "$SAVER" ]]; then
-  mv "$SAVER" "$BAK_SAVER" || fail_swap_build "备份旧屏保失败"
-  HAD_OLD_SAVER=1
-fi
-mv "$STAGE_SAVER" "$SAVER" || fail_swap_build "替换屏保失败"
-SWAPPED_SAVER=1
-
-rm -rf "$BAK_APP" "$BAK_SAVER"
-
-echo "打包完成：$APP"
-echo "打包完成：$SAVER"
+shlock -p $$ -f .build.lock || { echo "另一次构建正在替换 build" >&2; exit 1; }
+if [[ -e build ]]; then mv build "$TMPB/previous"; fi
+mv "$TMPB/output" build
+echo "已构建并验证 AI Wallpaper.app 和 AI Wallpaper.saver"

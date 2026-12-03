@@ -33,6 +33,8 @@ cd ai-boot-animations/wallpaper
 ./install.sh
 ```
 
+Source builds use the system decoder to extract four first frames. If decoding fails, the build tool tries FFmpeg on PATH.
+
 The installer places the app at `~/Applications/AI Wallpaper.app`, installs the screen saver plugin at `~/Library/Screen Savers/AI Wallpaper.saver`, and registers a LaunchAgent (`~/Library/LaunchAgents/io.github.celestewynne0506-pixel.ai-wallpaper.plist`) for login auto-start.
 
 ## Menu Bar Controls (✨ 壁纸)
@@ -48,39 +50,26 @@ Once installed, **✨ 壁纸** appears on the right side of the menu bar (menu l
 
 > 💡 If the menu bar icon is hidden by the notch or crowded menu bar items, reopening `AI Wallpaper.app` (from `~/Applications` or Spotlight `⌘ Space`) toggles the desktop wallpaper on/off.
 
-## Risk Notice
+## Static wallpaper, screen saver and restoration
 
-Please understand how AI Wallpaper works and its caveats before installing:
+The live desktop plays in a muted desktop-level window. With supported settings, the app also uses the animation’s first frame behind the menu bar and between Spaces. These frames are stored in `~/Library/Application Support/AI Wallpaper/`.
 
-1. **Desktop window + first-frame static wallpaper**: the live video is a borderless window placed on the desktop layer. At the same time, the app temporarily sets your macOS static wallpaper to the first frame of the active animation (stored in `~/Library/Application Support/AI Wallpaper/`) so the translucent menu bar, Space switching, and Mission Control don't flash your old wallpaper underneath.
-2. **Direct edits to an undocumented macOS plist**: when updating static wallpapers across all Spaces or toggling the screen saver, the app directly reads and writes macOS's undocumented wallpaper store:
-   `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`
-   Before making its first change, the app persists the full original configuration for every Space, display, and `SystemDefault`. During restoration, it only writes back entries that still point to AI Wallpaper's first-frame directory or screen saver plugin (leaving any wallpaper or screen saver you manually changed in System Settings untouched), re-reads `Index.plist` to verify every restored entry, and deletes backups only after everything succeeds.
-   Even in the **current version**, automatic restoration can still be incomplete or limited under certain conditions:
-   - The `Index.plist` layout is unrecognized (e.g., a future macOS update changes the schema, or macOS 13 has no `Index.plist`): the app stops writing to `Index.plist` and shows a limited-functionality notice at the top of the menu;
-   - Backup preferences were manually cleared or corrupted, or upgraded from an earlier version with incomplete backups;
-   - System Settings or another process keeps modifying `Index.plist` concurrently during writes, or an original static wallpaper file was moved/deleted.
-   Whenever any item fails to restore, AI Wallpaper preserves all remaining backups and reports the exact failing entry; you can always re-select your preferred wallpaper or screen saver in **System Settings → Wallpaper / Screen Saver** without harming the system.
-3. **How to restore everything**:
-   - Unchecking **Enable wallpaper (「启用壁纸」)** or choosing **Quit (「彻底退出」)** restores your original desktop wallpaper
-   - Unchecking **Use animation as screen saver (「屏保用动画」)** restores your original screen saver
-   - Running `./uninstall.sh` restores **both** your desktop wallpaper and screen saver
-   - **Pause (「暂停」)** only pauses video playback and does **not** restore your original wallpaper
+- The app reads and updates the private macOS file `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`. It handles ordinary `Desktop` and `Idle` entries in recognized global, system default, Space and display locations. Linked settings, unknown layouts and an unavailable file disable automatic system changes. The menu displays “当前桌面设置不支持换静态壁纸/屏保”. Video playback still works, including on macOS 13 without this file.
+- Before the first change at each location, the app saves its full entry in app preferences. Turning off the wallpaper or quitting restores the desktop. Turning off the screen saver option restores the saver. Each location is checked on disk. A manual selection made in System Settings takes precedence. Backups for a disconnected display or missing Space stay available for another restore attempt.
+- If the file changes before the write, the operation stops. A failed read-back or system reload also stops the operation and preserves the backups. Another writer can still change the private file between the final read and replacement. Verification checks the file on disk. macOS controls when it displays the result.
+- When upgrading from the original 壁纸 app, the installer preserves backups before stopping the old process. It migrates only references with a usable backup for that location. A global saver backup from the old app can restore only the global entry. Local entries, image-path-only backups and linked settings from experimental builds may require manual recovery. If you added the old app to Open at Login yourself, disable that item in System Settings → General → Login Items.
 
 ## Uninstall
 
-Run from the source directory or the extracted Release archive:
+From the source directory or extracted Release archive, run:
 
 ```bash
 ./uninstall.sh
 ```
 
-The uninstall script runs in the following order:
-1. Unloads the LaunchAgent and stops any running current or legacy wallpaper processes, waiting up to 10 seconds to confirm all processes have exited (so no running process can write back first-frame wallpapers during restoration);
-2. Runs `AIWallpaper --restore-and-quit` to restore every desktop wallpaper and screen saver entry still pointing to AI Wallpaper and verifies the restored state on disk;
-3. **Only after both desktop wallpaper and screen saver restoration completely succeed (exit code 0)** does it remove the LaunchAgent plist, `~/Applications/AI Wallpaper.app`, `~/Library/Screen Savers/AI Wallpaper.saver`, `~/Library/Application Support/AI Wallpaper`, and app preferences.
+The script preserves any backups needed for the upgrade, unloads the two known login agents and confirms that both wallpaper processes have stopped. It then runs `AIWallpaper --restore-and-quit` to restore and verify the desktop and screen saver together. Full success allows it to remove the public app, saver, first frames, login agent files and public app preferences.
 
-If the old process fails to exit, the binary is missing, or any restoration item fails, the script aborts immediately **without deleting** the app, screen saver plugin, first-frame files, or preference backups. You can then manually re-select your wallpaper/screen saver in **System Settings → Wallpaper / Screen Saver**, or fix the reported issue and re-run `./uninstall.sh`.
+If the app is missing, shutdown fails or a location cannot be verified, the script stops and keeps the installed files and pending backups. Check the reason or location printed in Terminal. Reconnect the display, return to the relevant Space or select your preferred wallpaper and saver in System Settings, then try again. Incomplete legacy backups can leave locations that the app still cannot verify. The original 壁纸 app, assets, screen savers and preferences remain available for manual recovery.
 
 ## License
 
