@@ -1854,10 +1854,11 @@ namespace ClaudeBootAnimation
             // 时机保护（窗口可见时）：
             //   自动暂停：开屏还没走完、还没出第一帧、静态图还没交接完、正在重建 / 接缝时先不暂停，等稳了再按最新原因停；
             //   手动暂停：还没出第一帧、静态图还没交接完时也先让播放器跑出画面再停，免得把静态图或全透明卡死。
-            // 窗口隐藏（hidden）时不受首帧 / 静态交接限制，立刻停掉省电；恢复可见后交接未完成会自动先放出来完成交接，再按最新原因停
+            // 窗口隐藏（AutoHidden）优先决定暂停，绕过开屏尾段 / 首帧 / 静态交接 / 重建等待；恢复可见后再走现有交接逻辑
+            bool autoHidden = (active & AutoHidden) != 0;
             bool handoffPending = !hidden && (waitFrame || stillLeaving);
             bool autoDefer = !introGone || retiring != null || swapFrom != null || handoffPending;
-            bool want = (userPaused && !handoffPending) || (active != 0 && !autoDefer);
+            bool want = autoHidden || (userPaused && !handoffPending) || (active != 0 && !autoDefer);
             if (want == paused) return;
             if (want)
             {

@@ -402,8 +402,7 @@ final class Show {
     var lastDialogKey = ""       // 「主窗口号/对话框号/实际锚点号」，没对话框时为空
     var dialogSince = Date()     // 这个遮挡组合什么时候出现的
     var dialogOrderTries = 0     // 已经试过几次把浮层排到锚点下面
-    var dialogLastOrderAt: TimeInterval = 0   // 上次执行 order(.below) 的时间，等后续快照反映后再判成功/失败
-    var dialogOrderPending = false            // 上一次 order(.below) 是否还在等快照确认
+    var dialogOrderPendingAt: TimeInterval?   // 上次执行 order(.below) 待快照确认的时间；nil 表示没有待确认请求
     var hiddenForDialog = false  // 确认排不进去（sheet 挂在主窗口上）：当前遮挡组合期间先把浮层藏起来
     private(set) var waitingToStart = false   // 首次重取快照为空：原窗口暂时不可见，等它重新可见并定位排序后再开始播放/音频/淡入
     var lastFrame = NSRect.zero
@@ -483,7 +482,6 @@ final class Show {
 
         if withIntro {
             overlay.ignoresMouseEvents = false   // 开屏阶段拦住点击
-            player.volume = Float(config.introVolume)
             let fadeAt = CMTimeMinimum(CMTime(seconds: config.fadeStartSeconds, preferredTimescale: 600), timeline.loopStart)
             timeObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: fadeAt)], queue: .main) { [weak self] in
                 self?.reveal()
@@ -618,11 +616,10 @@ final class Show {
     /// 确认原窗口可见并定位排序后再启动播放、音频和外层淡入
     private func beginPlayback(for target: TargetWindow) -> TimeInterval {
         waitingToStart = false
-        lastFrame = .zero
         place(target)
         if withIntro {
-            if subWin.parent !== overlay { overlay.addChildWindow(subWin, ordered: .above) }    // 字幕单独一层，不跟着背景变半透明
-            if skipWin.parent !== overlay { overlay.addChildWindow(skipWin, ordered: .above) }   // 「跳过」只用来跳过开屏；循环背景在菜单栏关
+            overlay.addChildWindow(subWin, ordered: .above)    // 字幕单独一层，不跟着背景变半透明
+            overlay.addChildWindow(skipWin, ordered: .above)   // 「跳过」只用来跳过开屏；循环背景在菜单栏关
             player.volume = Float(config.introVolume)
         }
         let initialInterval = applyOrdering(for: target) ?? 0.1
@@ -683,7 +680,7 @@ final class Show {
                 if backWithoutTarget { spaceState = .none; log("回到桌面后找不到目标窗口，浮层藏起来") }
                 if overlay.isVisible { overlay.orderOut(nil) }
                 sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
-                hiddenForDialog = false; lastDialogKey = ""; dialogOrderTries = 0; dialogOrderPending = false; dialogLastOrderAt = 0   // 目标真正离屏隐藏：对话框状态清掉，回来时重新判断
+                hiddenForDialog = false; lastDialogKey = ""; dialogOrderTries = 0; dialogOrderPendingAt = nil   // 目标真正离屏隐藏：对话框状态清掉，回来时重新判断
             }
             if NSRunningApplication(processIdentifier: pid) == nil { finish(fast: true) }
             return 0.1   // 最小化期间查窗口列表很便宜，0.1 秒一查，还原时背景能马上回来
@@ -764,7 +761,7 @@ final class Show {
         if dialogKey != lastDialogKey {
             // 对话框、主窗口或实际遮挡锚点变了：隐藏状态和重试次数都从头来，允许重新尝试
             let wasEmpty = lastDialogKey.isEmpty
-            lastDialogKey = dialogKey; dialogOrderTries = 0; dialogOrderPending = false; dialogLastOrderAt = 0; dialogSince = Date()
+            lastDialogKey = dialogKey; dialogOrderTries = 0; dialogOrderPendingAt = nil; dialogSince = Date()
             hiddenForDialog = false
             if !t.ownDialogAbove { log("对话框关了，浮层恢复") }
             else if wasEmpty { log("App 弹出对话框，浮层让到它下面") }
@@ -776,14 +773,14 @@ final class Show {
             if hiddenForDialog { return Date().timeIntervalSince(dialogSince) < 1 ? 1.0 / 60 : 1.0 / 15 }
             if overlay.level != .normal || t.overlayNeedsOrdering || !overlay.isVisible {
                 let now = ProcessInfo.processInfo.systemUptime
-                if dialogOrderPending {
-                    let elapsed = now - dialogLastOrderAt
+                if let pendingAt = dialogOrderPendingAt {
+                    let elapsed = now - pendingAt
                     // 刚调完 order(.below)，快照可能还没反映排序结果（或刚显示的浮层还没进窗口列表）：先等有效快照，不误判失败
                     if elapsed < Self.dialogOrderSettleWait || (t.overlayFrame == nil && elapsed < Self.dialogOrderSnapshotTimeout) {
                         if t.number != lastTarget { lastTarget = t.number; log("跟随窗口 \(t.number)") }
                         return 1.0 / 60
                     }
-                    dialogOrderPending = false
+                    dialogOrderPendingAt = nil
                 }
                 if dialogOrderTries >= 2 {
                     // 多次有效快照仍排不到主窗口之上、所有遮挡窗之下（如 sheet 和主窗口是一组）：当前遮挡组合期间保持隐藏，避免每轮闪现
@@ -791,13 +788,12 @@ final class Show {
                     return 1.0 / 60
                 }
                 dialogOrderTries += 1
-                dialogOrderPending = true
-                dialogLastOrderAt = now
+                dialogOrderPendingAt = now
                 for w in [overlay, subWin, skipWin] where w.level != .normal { w.level = .normal }
                 overlay.order(.below, relativeTo: anchor)
             } else {
                 dialogOrderTries = 0
-                dialogOrderPending = false
+                dialogOrderPendingAt = nil
             }
             if t.number != lastTarget { lastTarget = t.number; log("跟随窗口 \(t.number)") }
             return 1.0 / 60
@@ -978,14 +974,13 @@ final class Show {
                 self.releaseHoldingForStill()
                 return
             }
-            if self.player.currentItem?.status == .failed {
-                log("循环背景播放器失败，结束本次显示")
+            if self.player.currentItem?.status != .failed && self.playerView.playerLayer.isReadyForDisplay {
+                if self.paused { self.player.pause() }
+                self.startFadeIn()
+            } else {
+                log("等待循环背景首帧超时（\(Int(Self.pendingFadeInTimeout)) 秒），结束本次显示")
                 self.teardown()
-                return
             }
-            if self.paused { self.player.pause() }
-            log("等待循环背景首帧超时（\(Int(Self.pendingFadeInTimeout)) 秒），直接淡入")
-            self.startFadeIn()
         }
         fadeInFallbackTimer = timer
         RunLoop.main.add(timer, forMode: .common)
