@@ -1,5 +1,7 @@
 # Gemini 开机动画 · Gemini Boot Animation for Antigravity
 
+中文 | [English](README.en.md)
+
 > 属于 [ai-boot-animations](../README.md) 合集，是 [Claude 开机动画](../claude/) 和 [GPT 开机动画](../codex/) 的姊妹版。
 
 给 Google 的 AI 编程工具 Antigravity（Mac / Windows）加一段开机动画：每次打开 Antigravity，先在窗口上播放一段 Gemini 双剑少女的开屏，进入循环画面后慢慢透出真正的 Antigravity 界面，留下一层半透明的动态背景。
@@ -145,7 +147,3 @@ Antigravity 开着的时候，菜单栏右边会出现一个四芒星 ✦，点�
 - 代码：[GPL-3.0](../LICENSE)：可以自由使用、学习和修改；发布改过的版本时必须同样以 GPL-3.0 开源，并保留原作者署名
 - 动画素材：[CC BY-NC-ND 4.0](assets/LICENSE.md)，可以安装、分享，不能商用、不能改后再发布。角色是网上流传的 Gemini 拟人形象，画面由即梦（Seedance 模型）生成，分镜与动作设计由作者完成
 - 音效：Freesound CC0 素材；配音用 ElevenLabs 生成。见 [CREDITS.md](CREDITS.md)
-
----
-
-**English (short):** An unofficial Gemini boot animation for Google's Antigravity IDE (bundle id `com.google.antigravity`) on macOS and Windows (`Antigravity.exe`). A tiny menu-bar helper overlays Antigravity's window with an intro animation, then fades into a translucent, click-through looping background. It never modifies Antigravity.app and can be installed alongside the Claude and GPT boot animations. Install with the one-liners above (macOS 13+ / Windows 10–11); uninstall from the ✦ menu or with `./uninstall.sh`. Code is GPL-3.0; animation assets are CC BY-NC-ND 4.0.

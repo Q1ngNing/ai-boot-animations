@@ -1,5 +1,7 @@
 # AI 开机动画 · Mac 四合一
 
+中文 | [English](README.en.md)
+
 所有动画菜单栏合并为一个 ✨ 进行管理，Claude、ChatGPT（含 Codex）、Antigravity（Gemini）、DeepSeek Harness 四个都在里面。装的时候会搬走原版的设置，再问要不要卸掉原版。和单独版一样，不修改这四个应用的任何文件。
 
 - **菜单栏图标**：Claude 版的 ✨。四个应用里任意一个开着时才出现。
