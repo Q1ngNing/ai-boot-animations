@@ -165,14 +165,15 @@ struct TargetWindow {
     let overlayNeedsOrdering: Bool
     /// 目标 App 自己的选文件面板、sheet、对话框排在主窗口前面并压着它：浮层要让到这些小窗下面
     let ownDialogAbove: Bool
-    /// 最上面那个压着主窗口的同 App 小窗的窗口号，以及浮层此刻是不是排在它上面（sheet 挂在主窗口上，排在主窗口上方会连 sheet 一起盖住）
+    /// 最靠近主窗口（最下面）那个压着主窗口的同 App 小窗的窗口号，以及浮层此刻是不是排在它上面（sheet 挂在主窗口上，排在主窗口上方会连 sheet 一起盖住）
     let ownDialogNumber: Int?
     let overlayAboveDialog: Bool
     let overlayFrame: NSRect?   // 浮层在同一份窗口列表里的位置（Cocoa 坐标）；和目标窗口从同一份列表取，切桌面滑动中才不会各取到不同的一帧
 }
 
 /// preferred：上次跟随的窗口号。它还在屏上就继续跟它，不因为弹出更大的同 App 窗口（选文件面板等）就换目标
-func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, preferred: Int? = nil, allowSwitch: Bool = true) -> TargetWindow? {
+/// ignoredNumbers：动画自己的浮层窗口号（overlay、字幕窗、跳过按钮窗），只跳过它们，不跳过设置窗口等本进程其它窗口
+func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, ignoredNumbers: Set<Int> = [], preferred: Int? = nil, allowSwitch: Bool = true) -> TargetWindow? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                 kCGNullWindowID) as? [[String: Any]] else { return nil }
     var best: (Int, CGRect)?
@@ -188,8 +189,7 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, preferred: Int? = n
         if best == nil || r.width * r.height > best!.1.width * best!.1.height { best = (num, r) }
     }
     guard let (num, r) = best, let primary = NSScreen.screens.first else { return nil }
-    // 列表由前到后排；排在 ChatGPT 窗口前面、又和它重叠的别家窗口，代表 ChatGPT 窗口被盖住了
-    let me = getpid()
+    // 列表由前到后排；排在目标窗口前面、又和它重叠的别家窗口（以及本程序的设置窗口），代表目标窗口被盖住了
     var covered = false
     var fullyCovered = false
     var overlayAboveTarget = false
@@ -202,8 +202,9 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, preferred: Int? = n
     for w in list {
         let number = w[kCGWindowNumber as String] as? Int
         if number == num { break }
-        if let overlayNumber, number == overlayNumber { overlayAboveTarget = true; overlaySeen = true }
-        guard let owner = w[kCGWindowOwnerPID as String] as? Int32, owner != me,
+        if let overlayNumber, number == overlayNumber { overlayAboveTarget = true; overlaySeen = true; continue }
+        if let number, ignoredNumbers.contains(number) { continue }
+        guard let owner = w[kCGWindowOwnerPID as String] as? Int32,
               (w[kCGWindowLayer as String] as? Int) == 0,
               let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
         if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
@@ -223,7 +224,8 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, preferred: Int? = n
             }
             if dialogAlpha >= 0.98, bounds.width >= 80, bounds.height >= 40, overlap.width >= 20, overlap.height >= 20 {
                 ownDialog = true
-                if dialogNumber == nil { dialogNumber = number; overlayAboveDialog = overlaySeen }
+                // 多个重叠对话框同时开着时，取最靠近主窗口（列表里最后一个、最下面）的那个，避免浮层夹在对话框中间盖住下面的
+                if let number { dialogNumber = number; overlayAboveDialog = overlaySeen }
                 if overlayAboveTarget { coveringWindowBelowOverlay = true }
             }
             continue
@@ -234,7 +236,7 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, preferred: Int? = n
             if bounds.contains(r), (w[kCGWindowAlpha as String] as? Double ?? 1) >= 1 { fullyCovered = true }
         }
     }
-    if allowSwitch, let frontMain { return findTargetWindow(pid: pid, overlayNumber: overlayNumber, preferred: frontMain, allowSwitch: false) }   // 只换一次，不来回递归
+    if allowSwitch, let frontMain { return findTargetWindow(pid: pid, overlayNumber: overlayNumber, ignoredNumbers: ignoredNumbers, preferred: frontMain, allowSwitch: false) }   // 只换一次，不来回递归
     // CG 坐标原点在主屏左上角，Cocoa 在主屏左下角
     func cocoa(_ r: CGRect) -> NSRect { NSRect(x: r.origin.x, y: primary.frame.height - r.origin.y - r.height, width: r.width, height: r.height) }
     var overlayFrame: NSRect?
@@ -509,8 +511,7 @@ final class Show {
             overlay.addChildWindow(subWin, ordered: .above)    // 字幕单独一层，不跟着背景变半透明
             overlay.addChildWindow(skipWin, ordered: .above)   // 「跳过」只用来跳过开屏；循环背景在菜单栏关
         }
-        overlay.orderFront(nil)
-        overlay.order(.above, relativeTo: target.number)
+        let initialInterval = applyOrdering(for: target) ?? 0.1
         player.play()
         log(withIntro ? "开始播放开屏动画，目标窗口 \(target.number) \(target.cocoaFrame)"
                       : "直接开启循环背景，目标窗口 \(target.number)")
@@ -521,7 +522,7 @@ final class Show {
             }
         }
 
-        scheduleFollow(every: 0.1)
+        scheduleFollow(every: initialInterval)
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
             guard let self, !self.sleeping, self.phase != .done else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -555,8 +556,8 @@ final class Show {
         workspaceObservers.append(workspace.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            // 别的 App 到前台：它的窗口可能马上盖到 ChatGPT 上，窗口列表要晚几十毫秒才反映出来，先立刻降回普通层级，免得浮层压在它上面
-            if let self, let app, app.processIdentifier != self.pid, app.processIdentifier != getpid() {
+            // 别的 App（或本程序的设置窗口）到前台：它的窗口可能马上盖到目标窗口上，窗口列表要晚几十毫秒才反映出来，先立刻降回普通层级，免得浮层压在它上面
+            if let self, let app, app.processIdentifier != self.pid {
                 self.lastOtherActivation = Date()
                 // 切桌面时（正跟着桌面滑，或浮层不在当前桌面）不降层级：别的 App 的窗口在另一个桌面上，盖不到浮层；
                 // 降了又不能重新排序（会把浮层带到新桌面），滑回来时浮层会掉到目标窗口下面，整段滑动看不到背景
@@ -585,7 +586,11 @@ final class Show {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func refreshTracking() {
+    var ownWindowNumbers: Set<Int> {
+        Set([overlay.windowNumber, subWin.windowNumber, skipWin.windowNumber].filter { $0 > 0 })
+    }
+
+    func refreshTracking() {
         guard !sleeping, phase != .done else { return }
         let interval = follow()
         if phase != .done { scheduleFollow(every: interval) }
@@ -618,6 +623,7 @@ final class Show {
     /// 跟着 ChatGPT 窗口移动/缩放，并保持正好压在它上面（不会盖到别的 App 的窗口）
     private func follow() -> TimeInterval {
         guard let t = findTargetWindow(pid: pid, overlayNumber: overlay.windowNumber,
+                                       ignoredNumbers: delegate.overlayWindowNumbers.union(ownWindowNumbers),
                                        preferred: lastTarget >= 0 ? lastTarget : nil) else {
             // 刚才正跟着桌面滑，或浮层不在当前桌面 = 用户切到别的桌面了：浮层留在 ChatGPT 那个桌面上，切回来时跟着桌面一起滑进来，不用等。
             // 滑走的那一刻 isOnActiveSpace 可能还没更新，不能单靠它
@@ -681,14 +687,23 @@ final class Show {
         place(t)
         // 目标窗口被挪到别的桌面：重新显示一次，浮层才会跟过去。刚跟着桌面滑回来时 isOnActiveSpace 可能还没更新，不能当成被挪走
         if !wasFollowingSpace && overlay.isVisible && !overlay.isOnActiveSpace { overlay.orderOut(nil) }
-        // ChatGPT 窗口没被别的 App 压着（不管 ChatGPT 在不在前台）：浮层放到浮动层级，点 ChatGPT 时它把自己窗口提上来也盖不过浮层
-        //   （以前只在 ChatGPT 在前台时才升，别的 App 最小化后再点 ChatGPT，ChatGPT 会先盖过浮层一两帧，看着就是闪黑）
-        // 被别的 App 压着：降回普通层级，紧贴在 ChatGPT 窗口上方，不会盖住别的 App（这种情况点 ChatGPT 仍可能轻微闪一下：ChatGPT 提窗口比外部程序快，抢不过）
+        if let dialogInterval = applyOrdering(for: t) { return dialogInterval }
+        if t.fullyCovered { return 0.5 }
+        guard trackingDrag else { return 0.1 }
+        let refreshRate = overlay.screen?.maximumFramesPerSecond ?? 60
+        return 1.0 / Double(min(120, max(60, refreshRate)))
+    }
+
+    /// 按目标窗口此刻的遮挡和对话框状态定好层级并排到对应位置；返回非 nil 表示需要立刻按该间隔轮询（如对话框开着）
+    private func applyOrdering(for t: TargetWindow) -> TimeInterval? {
+        // 目标窗口没被别的 App 压着（不管它在不在前台）：浮层放到浮动层级，点目标 App 时它把自己窗口提上来也盖不过浮层
+        //   （以前只在目标 App 在前台时才升，别的 App 最小化后再点目标 App，目标 App 会先盖过浮层一两帧，看着就是闪黑）
+        // 被别的 App 压着：降回普通层级，紧贴在目标窗口上方，不会盖住别的 App（这种情况点目标 App 仍可能轻微闪一下：目标 App 提窗口比外部程序快，抢不过）
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-        // 别的 App 刚到前台的 0.3 秒内先不升（它的窗口可能正要盖上来，窗口列表还没反映）；ChatGPT 自己在前台不受限
+        // 别的 App 刚到前台的 0.3 秒内先不升（它的窗口可能正要盖上来，窗口列表还没反映）；目标 App 自己在前台不受限
         let otherJustActivated = frontPID != pid && Date().timeIntervalSince(lastOtherActivation) < 0.3
         lastCoveredByOther = t.coveredByOtherApp
-        // App 自己弹出选文件面板、对话框时也降回普通层级、紧贴主窗口上方，让这些小窗露在浮层上面；关掉后恢复
+        // App 自己弹出选文件面板、对话框时也降回普通层级、排到对话框下面，让这些小窗露在浮层上面；关掉后恢复
         let dialogKey = t.ownDialogAbove ? "\(t.number)/\(t.ownDialogNumber ?? -1)" : ""
         if dialogKey != lastDialogKey {
             // 连着换了一个对话框、或换了主窗口：隐藏状态和重试次数都从头来，不沿用上一个对话框的
@@ -715,7 +730,7 @@ final class Show {
             return 1.0 / 60
         }
         let level: NSWindow.Level = !t.coveredByOtherApp && !t.ownDialogAbove && !otherJustActivated ? .floating : .normal
-        // 先把层级定好再显示，直接排到最终位置，不经过「先到最前面、再退回 ChatGPT 上方」的中间状态
+        // 先把层级定好再显示，直接排到最终位置，不经过「先到最前面、再退回目标窗口上方」的中间状态
         let levelChanged = overlay.level != level
         if levelChanged {
             for w in [overlay, subWin, skipWin] { w.level = level }
@@ -727,10 +742,7 @@ final class Show {
             }
         } else if !wasVisible { overlay.orderFront(nil) }
         if t.number != lastTarget { lastTarget = t.number; log("跟随窗口 \(t.number)") }
-        if t.fullyCovered { return 0.5 }
-        guard trackingDrag else { return 0.1 }
-        let refreshRate = overlay.screen?.maximumFramesPerSecond ?? 60
-        return 1.0 / Double(min(120, max(60, refreshRate)))
+        return nil
     }
 
     /// 点「跳过」：跳过开屏。开着循环背景就直接跳到循环段并透出界面，否则整个关掉
@@ -968,7 +980,13 @@ final class SettingsWindow: NSWindowController {
         if shown.isEmpty { shown = app?.controllers ?? [] }   // 一个都没装：全列出来，至少能看设置
         picker.removeAllItems()
         picker.addItems(withTitles: shown.map { $0.p.menuTitle })
-        if let k = keep, let i = shown.firstIndex(where: { $0 === k }) { picker.selectItem(at: i) }
+        if let k = keep, let i = shown.firstIndex(where: { $0 === k }) {
+            picker.selectItem(at: i)
+        } else if let i = shown.firstIndex(where: { $0.targetRunning }) {
+            picker.selectItem(at: i)
+        } else if !shown.isEmpty {
+            picker.selectItem(at: 0)
+        }
     }
     func select(_ c: Controller) {
         if let i = shown.firstIndex(where: { $0 === c }) { picker.selectItem(at: i) }
@@ -1089,7 +1107,7 @@ final class Controller: NSObject {
     func startOnCurrentWindow(withIntro: Bool, exitWhenDone: Bool) -> Bool {
         guard show == nil,
               let a = NSRunningApplication.runningApplications(withBundleIdentifier: p.bundleID).first,
-              let t = findTargetWindow(pid: a.processIdentifier) else { return false }
+              let t = findTargetWindow(pid: a.processIdentifier, ignoredNumbers: app?.overlayWindowNumbers ?? []) else { return false }
         start(pid: a.processIdentifier, target: t, withIntro: withIntro, exitWhenDone: exitWhenDone)
         return true
     }
@@ -1106,7 +1124,7 @@ final class Controller: NSObject {
         waiting = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             if self.show != nil { timer.invalidate(); self.waiting = nil; return }   // 已经有一场在放（手动开的），不再重复建
-            if let t = findTargetWindow(pid: pid) {
+            if let t = findTargetWindow(pid: pid, ignoredNumbers: self.app?.overlayWindowNumbers ?? []) {
                 timer.invalidate()
                 self.waiting = nil
                 self.start(pid: pid, target: t, withIntro: withIntro, exitWhenDone: false)
@@ -1155,6 +1173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var settings: SettingsWindow?
     var topItems: [NSMenuItem] = []
+    /// 所有正在播放的动画自己的浮层窗口号（overlay、字幕窗、跳过按钮窗）
+    var overlayWindowNumbers: Set<Int> { Set(controllers.compactMap(\.show).flatMap(\.ownWindowNumbers)) }
 
     /// 菜单栏图标只在四个应用里至少有一个开着（或正在放动画）时出现
     func syncIcon() {
@@ -1274,12 +1294,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openSettings() {
         controllers.forEach { $0.config = Config.load($0.p) }
         if settings == nil { settings = SettingsWindow(app: self) } else { settings!.reloadPicker() }
-        // 默认选中正开着的那个应用
-        if let c = controllers.first(where: { $0.targetRunning }) { settings!.select(c) } else { settings!.refresh() }
+        settings!.refresh()
         settings!.window?.center()
         NSApp.activate(ignoringOtherApps: true)
         settings!.showWindow(nil)
         settings!.window?.makeKeyAndOrderFront(nil)
+        controllers.forEach { $0.show?.refreshTracking() }
     }
     /// 已经在后台运行时再次打开 App（启动台 / 聚焦搜索 / 双击）→ 弹出设置窗口
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

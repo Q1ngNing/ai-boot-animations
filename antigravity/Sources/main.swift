@@ -110,7 +110,7 @@ struct TargetWindow {
     let overlayNeedsOrdering: Bool
     /// 目标 App 自己的选文件面板、sheet、对话框排在主窗口前面并压着它：浮层要让到这些小窗下面
     let ownDialogAbove: Bool
-    /// 最上面那个压着主窗口的同 App 小窗的窗口号，以及浮层此刻是不是排在它上面（sheet 挂在主窗口上，排在主窗口上方会连 sheet 一起盖住）
+    /// 最靠近主窗口（最下面）那个压着主窗口的同 App 小窗的窗口号，以及浮层此刻是不是排在它上面（sheet 挂在主窗口上，排在主窗口上方会连 sheet 一起盖住）
     let ownDialogNumber: Int?
     let overlayAboveDialog: Bool
     let overlayFrame: NSRect?   // 浮层在同一份窗口列表里的位置（Cocoa 坐标）；和目标窗口从同一份列表取，切桌面滑动中才不会各取到不同的一帧
@@ -168,7 +168,8 @@ func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil, preferred: Int? = n
             }
             if dialogAlpha >= 0.98, bounds.width >= 80, bounds.height >= 40, overlap.width >= 20, overlap.height >= 20 {
                 ownDialog = true
-                if dialogNumber == nil { dialogNumber = number; overlayAboveDialog = overlaySeen }
+                // 多个重叠对话框同时开着时，取最靠近主窗口（列表里最后一个、最下面）的那个，避免浮层夹在对话框中间盖住下面的
+                if let number { dialogNumber = number; overlayAboveDialog = overlaySeen }
                 if overlayAboveTarget { coveringWindowBelowOverlay = true }
             }
             continue
@@ -453,8 +454,7 @@ final class Show {
             overlay.addChildWindow(subWin, ordered: .above)    // 字幕单独一层，不跟着背景变半透明
             overlay.addChildWindow(skipWin, ordered: .above)   // 「跳过」只用来跳过开屏；循环背景在菜单栏关
         }
-        overlay.orderFront(nil)
-        overlay.order(.above, relativeTo: target.number)
+        let initialInterval = applyOrdering(for: target) ?? 0.1
         player.play()
         log(withIntro ? "开始播放开屏动画，Antigravity 窗口 \(target.number) \(target.cocoaFrame)"
                       : "直接开启循环背景，Antigravity 窗口 \(target.number)")
@@ -465,7 +465,7 @@ final class Show {
             }
         }
 
-        scheduleFollow(every: 0.1)
+        scheduleFollow(every: initialInterval)
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
             guard let self, !self.sleeping, self.phase != .done else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -625,6 +625,15 @@ final class Show {
         place(t)
         // 目标窗口被挪到别的桌面：重新显示一次，浮层才会跟过去。刚跟着桌面滑回来时 isOnActiveSpace 可能还没更新，不能当成被挪走
         if !wasFollowingSpace && overlay.isVisible && !overlay.isOnActiveSpace { overlay.orderOut(nil) }
+        if let dialogInterval = applyOrdering(for: t) { return dialogInterval }
+        if t.fullyCovered { return 0.5 }
+        guard trackingDrag else { return 0.1 }
+        let refreshRate = overlay.screen?.maximumFramesPerSecond ?? 60
+        return 1.0 / Double(min(120, max(60, refreshRate)))
+    }
+
+    /// 按目标窗口此刻的遮挡和对话框状态定好层级并排到对应位置；返回非 nil 表示需要立刻按该间隔轮询（如对话框开着）
+    private func applyOrdering(for t: TargetWindow) -> TimeInterval? {
         // Antigravity 窗口没被别的 App 压着（不管 Antigravity 在不在前台）：浮层放到浮动层级，点 Antigravity 时它把自己窗口提上来也盖不过浮层
         //   （以前只在 Antigravity 在前台时才升，别的 App 最小化后再点 Antigravity，Antigravity 会先盖过浮层一两帧，看着就是闪黑）
         // 被别的 App 压着：降回普通层级，紧贴在 Antigravity 窗口上方，不会盖住别的 App（这种情况点 Antigravity 仍可能轻微闪一下：Antigravity 提窗口比外部程序快，抢不过）
@@ -632,7 +641,7 @@ final class Show {
         // 别的 App 刚到前台的 0.3 秒内先不升（它的窗口可能正要盖上来，窗口列表还没反映）；Antigravity 自己在前台不受限
         let otherJustActivated = frontPID != pid && Date().timeIntervalSince(lastOtherActivation) < 0.3
         lastCoveredByOther = t.coveredByOtherApp
-        // App 自己弹出选文件面板、对话框时也降回普通层级、紧贴主窗口上方，让这些小窗露在浮层上面；关掉后恢复
+        // App 自己弹出选文件面板、对话框时也降回普通层级、排到对话框下面，让这些小窗露在浮层上面；关掉后恢复
         let dialogKey = t.ownDialogAbove ? "\(t.number)/\(t.ownDialogNumber ?? -1)" : ""
         if dialogKey != lastDialogKey {
             // 连着换了一个对话框、或换了主窗口：隐藏状态和重试次数都从头来，不沿用上一个对话框的
@@ -671,10 +680,7 @@ final class Show {
             }
         } else if !wasVisible { overlay.orderFront(nil) }
         if t.number != lastTarget { lastTarget = t.number; log("跟随窗口 \(t.number)") }
-        if t.fullyCovered { return 0.5 }
-        guard trackingDrag else { return 0.1 }
-        let refreshRate = overlay.screen?.maximumFramesPerSecond ?? 60
-        return 1.0 / Double(min(120, max(60, refreshRate)))
+        return nil
     }
 
     /// 点「跳过」：跳过开屏。开着循环背景就直接跳到循环段并透出界面，否则整个关掉
