@@ -43,6 +43,7 @@ namespace DeepSeekBootAnimation
     {
         public bool PlayIntro = true;            // DeepSeek Harness 启动时播放开屏动画
         public bool LoopBackground = true;       // 开屏后保留半透明循环背景
+        public bool StaticBackground = false;    // 静态背景：开屏放完后停在开屏最后一帧，不放循环视频（播放器全关，不解码）
         public double FadeStartSeconds = 11.7;   // 成片 11.2–11.7s 淡入最终姿势，11.7s 亮满，从这里开始透出；成片 12.54s 放完接 loop（首帧接成片末帧）
         public double FadeDurationSeconds = 1.2; // 从不透明淡到半透明用多久
         public double ResidualAlpha = 0.25;      // 循环背景不透明度
@@ -81,6 +82,7 @@ namespace DeepSeekBootAnimation
                     {
                         c.PlayIntro = B(d, "playIntro", c.PlayIntro);
                         c.LoopBackground = B(d, "loopBackground", c.LoopBackground);
+                        c.StaticBackground = B(d, "staticBackground", c.StaticBackground);
                         c.FadeStartSeconds = D(d, "fadeStartSeconds", c.FadeStartSeconds);
                         c.FadeDurationSeconds = D(d, "fadeDurationSeconds", c.FadeDurationSeconds);
                         c.ResidualAlpha = D(d, "residualAlpha", c.ResidualAlpha);
@@ -126,6 +128,7 @@ namespace DeepSeekBootAnimation
                 sb.Append("  \"playIntro\" : " + L(PlayIntro) + ",\n");
                 sb.Append("  \"residualAlpha\" : " + N(ResidualAlpha) + ",\n");
                 sb.Append("  \"showSubtitles\" : " + L(ShowSubtitles) + ",\n");
+                sb.Append("  \"staticBackground\" : " + L(StaticBackground) + ",\n");
                 sb.Append("  \"subtitleFadeSeconds\" : " + N(SubtitleFadeSeconds) + ",\n");
                 sb.Append("  \"subtitleWidthRatio\" : " + N(SubtitleWidthRatio) + ",\n");
                 sb.Append("  \"subtitles\" : [\n");
@@ -665,6 +668,14 @@ namespace DeepSeekBootAnimation
         // 开屏音量渐变
         double volFrom, volTo; DateTime volT0; double volDur = -1;
 
+        // ── 静态背景：开屏放完后盖一张开屏最后一帧（assets\intro-last.png），循环播放器全部关掉，不再解码 ──
+        Image still;                 // 盖在视频上面的静态图
+        Image stillGone;             // 正在淡出撤掉的静态图（这时又打开静态背景就把它接回来）
+        bool isStatic, stillLeaving; // stillLeaving：关掉静态背景后，新播放器稳稳动起来之前静态图先盖着
+        bool introClosing;           // 开屏播放器已经在淡出 / 已经关掉
+        int staticToken;
+        bool stillMissingLogged;
+
         static string Asset(string name) { return Path.Combine(App.AssetsDir, name); }
 
         public Show(Target t, Config c, bool withIntro, Action onDone)
@@ -679,11 +690,9 @@ namespace DeepSeekBootAnimation
                 && !(File.Exists(single) && File.GetLastWriteTimeUtc(single) > File.GetLastWriteTimeUtc(x2).AddSeconds(2));
             loopFile = overlapLoop ? "loop-x2.mp4" : "loop.mp4";
             Log.W(overlapLoop ? "循环段：重叠交接（loop-x2.mp4）" : "循环段：放完再接（loop.mp4）");
-            loopA = MakeLoopPlayer();
-            loopB = MakeLoopPlayer();
-            Panel.SetZIndex(loopA, 1); Panel.SetZIndex(loopB, 0);
-            grid.Children.Add(loopA); grid.Children.Add(loopB);
-            activeLoop = loopA;
+            // 直接开背景 + 静态背景：根本不建循环播放器，直接盖最后一帧
+            BitmapSource startStill = !withIntro && config.StaticBackground ? LoadStill() : null;
+            if (startStill == null) CreateLoops();
 
             if (withIntro)
             {
@@ -777,10 +786,11 @@ namespace DeepSeekBootAnimation
             }
             else
             {
-                loopA.Play();
                 phase = Phase.Revealed;
+                if (startStill != null) EnterStatic(startStill, 0, 0);
+                else loopA.Play();
                 RampAlpha(config.ResidualAlpha, config.FadeDurationSeconds, null);
-                Log.W("直接开启循环背景，窗口 " + Target.Hwnd);
+                Log.W("直接开启循环背景" + (startStill != null ? "（静态背景）" : "") + "，窗口 " + Target.Hwnd);
             }
 
             // 解锁、远程桌面切回、换显示器 / 改分辨率之后，重建一次播放器
@@ -897,7 +907,7 @@ namespace DeepSeekBootAnimation
                 m.MediaOpened += delegate
                 {
                     if (primed) return; primed = true;
-                    if ((m != activeLoop && m != handTo) || phase == Phase.Intro) { m.Pause(); m.Position = TimeSpan.Zero; }
+                    if ((m != activeLoop && m != handTo) || phase == Phase.Intro || paused) { m.Pause(); m.Position = TimeSpan.Zero; }
                 };
                 m.Play();
             }
@@ -913,6 +923,135 @@ namespace DeepSeekBootAnimation
         }
 
         MediaElement OtherLoop(MediaElement m) { return m == loopA ? loopB : loopA; }
+
+        /// 建两个循环播放器，loopA 上场（MakePlayer 里已经 Play 了；activeLoop 是它，打开后不会被停在第一帧）
+        void CreateLoops()
+        {
+            loopA = MakeLoopPlayer();
+            loopB = MakeLoopPlayer();
+            Panel.SetZIndex(loopA, 1); Panel.SetZIndex(loopB, 0);
+            grid.Children.Add(loopA); grid.Children.Add(loopB);
+            activeLoop = loopA;
+        }
+
+        // ── 静态背景 ──
+
+        /// 开屏最后一帧：发布包里跟视频一起带的 intro-last.png（release.sh 用 ffmpeg 从 intro.mp4 抽出来）。
+        /// 用户换了自己的 intro.mp4（比图片新）就不用这张图，免得停在对不上的画面上，照常放循环
+        BitmapSource LoadStill()
+        {
+            string png = Asset("intro-last.png"), mp4 = Asset("intro.mp4");
+            string why = null;
+            try
+            {
+                if (!File.Exists(png)) why = "没有 intro-last.png";
+                else if (File.Exists(mp4) && File.GetLastWriteTimeUtc(mp4) > File.GetLastWriteTimeUtc(png).AddSeconds(2)) why = "intro.mp4 比 intro-last.png 新（换过开屏视频）";
+                else
+                {
+                    var b = new BitmapImage();
+                    b.BeginInit(); b.CacheOption = BitmapCacheOption.OnLoad; b.UriSource = new Uri(png, UriKind.Absolute); b.EndInit();
+                    b.Freeze();
+                    return b;
+                }
+            }
+            catch (Exception ex) { why = "intro-last.png 读不了：" + ex.Message; }
+            if (!stillMissingLogged) { stillMissingLogged = true; Log.W(why + "，静态背景用不了，照常放循环"); }
+            return null;
+        }
+
+        /// 按设置切换：开着静态背景且开屏已放完 → 盖上最后一帧；关掉 → 恢复循环。重复调用没关系（拖滑块时什么都不做）
+        void UpdateStatic(double fade)
+        {
+            if (phase != Phase.Revealed) return;
+            if (config.StaticBackground && !isStatic)
+            {
+                // 开屏尾巴还在放：等它放完自然定格。被「暂停」停在半路的话等不到放完，直接定格到最后一帧
+                if (!introGone && !paused) return;
+                var img = LoadStill();
+                if (img == null) return;
+                if (!introGone) { introGone = true; HideSubtitles(); CloseTop(); }
+                EnterStatic(img, fade, fade);
+            }
+            else if (!config.StaticBackground && isStatic) LeaveStatic();
+        }
+
+        /// 盖上最后一帧（fade 秒淡入），stopAfter 秒后把所有播放器停掉关掉——不只是暂停，解码器都释放
+        void EnterStatic(BitmapSource img, double fade, double stopAfter)
+        {
+            isStatic = true;
+            int token = ++staticToken;
+            paused = false; userPaused = false; // 静态背景本来就不动，「暂停」用不上；关掉静态背景后循环照常放
+            pendingAt = 0;               // 排着的重建作废
+            waitFrame = false;           // 不等视频出帧了
+            stillLeaving = false;
+            if (still == null && stillGone != null) { still = stillGone; stillGone = null; } // 刚关掉又打开：接回正在淡出的那张
+            if (still == null)
+            {
+                still = new Image { Source = img, Stretch = Stretch.UniformToFill, Opacity = fade > 0 ? 0 : 1 }; // 跟视频一样铺满裁切
+                RenderOptions.SetBitmapScalingMode(still, BitmapScalingMode.HighQuality);
+                Panel.SetZIndex(still, 5);
+                grid.Children.Add(still);
+            }
+            // 从它现在的透明度接着淡入（还盖着的就不会先变透明再淡回来）
+            if (fade > 0) still.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, TimeSpan.FromSeconds(fade)));
+            else { still.BeginAnimation(UIElement.OpacityProperty, null); still.Opacity = 1; }
+            Action stop = delegate
+            {
+                if (!isStatic || token != staticToken || phase == Phase.Done) return;
+                DropCandidate();
+                swapFrom = null; swapTo = null; handFrom = null; handTo = null;
+                foreach (var m in new[] { loopA, loopB, retiring }) DisposePlayer(m);
+                loopA = null; loopB = null; activeLoop = null; retiring = null;
+                if (intro != null) { introClosing = true; try { intro.Visibility = Visibility.Collapsed; intro.Stop(); intro.Close(); } catch { } }
+                Log.W("静态背景：停在开屏最后一帧，播放器已全部关掉");
+            };
+            if (stopAfter <= 0) { stop(); return; }
+            var t = new DispatcherTimer { Interval = TimeSpan.FromSeconds(stopAfter) };
+            t.Tick += delegate { t.Stop(); stop(); };
+            t.Start();
+        }
+
+        /// 关掉静态背景：重新建播放器从循环开头放（循环片头接的就是开屏片尾），新播放器稳稳走起来后再撤静态图
+        void LeaveStatic()
+        {
+            isStatic = false;
+            ++staticToken;
+            Log.W("静态背景关掉，恢复循环背景");
+            // 静态背景期间停掉了遮挡和空闲检查，清掉可能过期的原因（保留 AutoHidden 和手动「继续」豁免），下一轮立刻重查；
+            // 已经消失的原因会在重查时连同豁免一起清掉，仍成立的继续沿用豁免
+            autoWhy &= ~(AutoCovered | AutoIdle);
+            nextCheckCoverTime = 0; nextIdleCheckMs = 0;
+            if (loopA == null) CreateLoops();   // 播放器已经关掉了就重建
+            else if (activeLoop != null) activeLoop.Play(); // 还在淡入、没来得及关：接着放（进静态前若暂停过，这里恢复）
+            if (intro != null && !introClosing)
+            {
+                // 开屏播放器还没关（开屏尾巴暂停在半路时开了又马上关）：它垫在静态图下面、盖在循环上面，淡出关掉
+                introClosing = true;
+                var iv = intro;
+                var f = new DoubleAnimation(0, TimeSpan.FromSeconds(0.25));
+                f.Completed += delegate { iv.Visibility = Visibility.Collapsed; try { iv.Stop(); iv.Close(); } catch { } };
+                iv.BeginAnimation(UIElement.OpacityProperty, f);
+            }
+            lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1; // 卡住检测从现在重新算
+            if (still != null) stillLeaving = true;
+        }
+
+        /// 新播放器稳稳走过 1 秒才撤静态图，0.25 秒淡出（跟 CheckRetire 同样的经验：刚开始那零点几秒画面还可能黑一两帧）。
+        /// 一直不动就一直盖着静态图，不按时间硬撤（不然露出黑底）；播放器卡住由 Watchdog 照常重建，新的动起来再撤
+        void CheckStillLeave(long now)
+        {
+            if (!stillLeaving || still == null || hidden) return;
+            if (activeLoop == null) return;
+            // 走过 1 秒（循环片本身不到 2 秒的话走过一半）才撤；这期间被「暂停」了，画面出来了就撤（暂停时进度不会再走）
+            double need = activeLoop.NaturalDuration.HasTimeSpan ? Math.Min(1.0, activeLoop.NaturalDuration.TimeSpan.TotalSeconds / 2) : 1.0;
+            if (paused) need = 0.1;
+            if (activeLoop.Position.TotalSeconds < need) return;
+            stillLeaving = false;
+            var s = still; still = null; stillGone = s;
+            var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.25));
+            fade.Completed += delegate { if (stillGone == s) { stillGone = null; grid.Children.Remove(s); } };
+            s.BeginAnimation(UIElement.OpacityProperty, fade);
+        }
 
         void OnLoopEnded(object s, RoutedEventArgs e)
         {
@@ -930,7 +1069,7 @@ namespace DeepSeekBootAnimation
             Log.W("循环背景播放器报错（" + (onStage ? "正在放的" : "待命的") + "）：" + ErrStr(e));
             // 正在放的坏了才整个重建；待命的坏了只换待命的，正在放的不受影响（#7：以前待命的一报错就重建，画面会停一下或消失几秒）
             if (onStage) LaterRebuild("播放器报错", 500);
-            else disp.BeginInvoke(new Action(delegate { if (phase != Phase.Done && (m == loopA || m == loopB) && m != activeLoop && m != handTo) ReplaceStandby(m); }));
+            else disp.BeginInvoke(new Action(delegate { if (phase != Phase.Done && !isStatic && (m == loopA || m == loopB) && m != activeLoop && m != handTo) ReplaceStandby(m); }));
         }
 
         static string ErrStr(ExceptionRoutedEventArgs e)
@@ -989,6 +1128,7 @@ namespace DeepSeekBootAnimation
             {
                 // 开屏 0.25 秒淡出再关（跟重建时撤旧画面一样）。以前一下子收掉，云端录屏偶尔在这一刻漏出一帧黑
                 var iv = intro;
+                introClosing = true;
                 var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.25));
                 fade.Completed += delegate { iv.Visibility = Visibility.Collapsed; iv.Stop(); iv.Close(); };
                 iv.BeginAnimation(UIElement.OpacityProperty, fade);
@@ -1010,7 +1150,7 @@ namespace DeepSeekBootAnimation
         // 每帧检查重叠交接（只在有 loop-x2.mp4 时）
         void CheckHandoff()
         {
-            if (paused || !overlapLoop || phase == Phase.Done || !introGone || swapFrom != null || activeLoop == null) return;
+            if (paused || isStatic || !overlapLoop || phase == Phase.Done || !introGone || swapFrom != null || activeLoop == null) return; // 静态背景淡入期间不再开新的交接
             if (handFrom != null && handFrom != activeLoop) { handFrom = null; handTo = null; } // 被重建 / 老办法接走了
             var cur = activeLoop;
             if (!cur.NaturalDuration.HasTimeSpan) return;
@@ -1105,7 +1245,7 @@ namespace DeepSeekBootAnimation
         void LaterRebuild(string why) { LaterRebuild(why, 2000); }
         void LaterRebuild(string why, int delayMs)
         {
-            if (phase == Phase.Done) return;
+            if (phase == Phase.Done || isStatic) return; // 静态背景没有播放器，不用重建
             pendingWhy = why;
             pendingAt = clock.ElapsedMilliseconds + delayMs;
         }
@@ -1115,7 +1255,7 @@ namespace DeepSeekBootAnimation
         /// 前三次隔 8 秒，之后隔 1 分钟（比如显示器关着、或者这台电脑根本解不了这个视频），返回 false 表示这次先不重建
         bool RebuildLoops(string why)
         {
-            if (phase == Phase.Done || phase == Phase.Ending) return true;
+            if (phase == Phase.Done || phase == Phase.Ending || isStatic) return true;
             long now = clock.ElapsedMilliseconds;
             long gap = failStreak < 3 ? 8000 : 60000;
             if (lastRecoverMs >= 0 && now - lastRecoverMs < gap) return false;
@@ -1169,7 +1309,7 @@ namespace DeepSeekBootAnimation
             nextSampleMs = now + 250;
             bool timerGap = lastSampleMs > 0 && now - lastSampleMs > 2000; // 电脑睡眠、整个程序卡住时计时器没跑，那段不算画面卡住
             lastSampleMs = now;
-            if (timerGap || paused || phase != Phase.Revealed || !introGone || hidden || activeLoop == null)
+            if (timerGap || paused || isStatic || phase != Phase.Revealed || !introGone || hidden || activeLoop == null)
             {
                 lastMoveMs = now; lastPos = -1; // 藏着、暂停着、还在开屏时不算；回来后重新计时
                 return;
@@ -1219,6 +1359,16 @@ namespace DeepSeekBootAnimation
         {
             if (introGone) return;
             introGone = true;
+            // 静态背景：不接循环段，最后一帧原样停住，静态图盖上去（和开屏最后一帧是同一张画面，看不出切换）
+            BitmapSource img = config.StaticBackground && config.LoopBackground && (phase == Phase.Intro || phase == Phase.Revealed) ? LoadStill() : null;
+            if (img != null)
+            {
+                Log.W("开屏放完，停在最后一帧（静态背景）");
+                if (phase == Phase.Intro) Reveal(false);
+                EnterStatic(img, 0, 0.3); // 静态图先盖上，0.3 秒后再关开屏和循环播放器
+                CloseTop();
+                return;
+            }
             Log.W("开屏放完，接循环段");
             loopA.Play();
             activeLoop = loopA;
@@ -1249,6 +1399,7 @@ namespace DeepSeekBootAnimation
                 CheckCover();
             }
             CheckRetire(now);
+            CheckStillLeave(now);
             DevHooks(now);
             CheckIdle(now);
             if (StartPaused && phase == Phase.Revealed && introGone && !waitFrame) { StartPaused = false; Log.W("切换显卡前是手动暂停：恢复成手动暂停"); SetPaused(true); }
@@ -1394,9 +1545,9 @@ namespace DeepSeekBootAnimation
         /// 每秒估算浮层被更上层窗口盖住的面积；多个窗口重叠的部分只算一次
         void CheckCover()
         {
-            // overlay隐藏 || overlay未识别到 || 未进入循环动画
+            // 静态背景 || overlay隐藏 || overlay未识别到 || 未进入循环动画
             // 开屏动画不会进行暂停检测，只会检测循环
-            if (hidden || overlayH == IntPtr.Zero || phase != Phase.Revealed || !introGone) return;
+            if (isStatic || hidden || overlayH == IntPtr.Zero || phase != Phase.Revealed || !introGone) return;
             // 保存当前overlay的位置和大小
             Native.RECT box;
             // 如果读取失败或者读取数值有问题就退出
@@ -1558,10 +1709,18 @@ namespace DeepSeekBootAnimation
             Log.W("点了跳过开屏");
             if (!config.LoopBackground) { Finish(true); return; }
             HideSubtitles();
-            loopA.Play(); activeLoop = loopA;
+            BitmapSource img = config.StaticBackground ? LoadStill() : null;
+            if (img != null)
+            {
+                // 静态背景：不接循环段。最后一帧垫在开屏下面，开屏淡出后露出它，0.9 秒后关掉所有播放器
+                Panel.SetZIndex(intro, 6);
+                EnterStatic(img, 0, 0.9);
+            }
+            else { loopA.Play(); activeLoop = loopA; }
             introGone = true;
             var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.9)) { EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut } };
             var iv = intro;
+            introClosing = true;
             fade.Completed += delegate { iv.Visibility = Visibility.Collapsed; iv.Stop(); iv.Close(); };
             intro.BeginAnimation(UIElement.OpacityProperty, fade);
             RampVolume(0, 0.9); // 开屏音效随画面一起淡出
@@ -1578,6 +1737,7 @@ namespace DeepSeekBootAnimation
             if (phase == Phase.Ending || phase == Phase.Done) return;
             if (phase == Phase.Revealed && alphaDur < 0) SetAlpha(c.ResidualAlpha);
             if (intro != null && !introGone) { volDur = -1; intro.Volume = c.IntroVolume; }
+            UpdateStatic(0.5); // 菜单 / 设置窗口里开关静态背景时马上切换
         }
 
         public void Finish(bool fast)
@@ -1620,7 +1780,8 @@ namespace DeepSeekBootAnimation
         /// 正在放开屏或循环背景（不算正在淡出关掉）
         public bool Playing { get { return phase == Phase.Intro || phase == Phase.Revealed; } }
         public bool InIntro { get { return phase == Phase.Intro; } }
-        public bool CanPause { get { return phase == Phase.Revealed; } }
+        public bool CanPause { get { return phase == Phase.Revealed && !isStatic; } } // 静态背景时没有在放的视频
+        public bool IsStatic { get { return isStatic; } }
 
         // ── #7：没人用电脑时暂停循环背景，不挡显示器熄屏 ──
         // WPF 的视频播放器（底层是 Windows Media Player）放视频时会一直告诉系统「有人在看视频」，显示器到点也不熄。
@@ -1632,6 +1793,7 @@ namespace DeepSeekBootAnimation
 
         void CheckIdle(long now)
         {
+            if (isStatic) return;
             if (now < nextIdleCheckMs) return;
             nextIdleCheckMs = now + 1000;
             if (now >= nextPowerReadMs) { displayOffSec = Native.DisplayOffAfterSec(); nextPowerReadMs = now + 60000; }
@@ -1661,7 +1823,7 @@ namespace DeepSeekBootAnimation
         /// 用户在托盘菜单里点「暂停 / 继续」
         public void SetPaused(bool p)
         {
-            if (phase != Phase.Revealed) return;
+            if (phase != Phase.Revealed || isStatic) return;
             if (p && paused && !userPaused) Log.W("自动暂停期间用户点了暂停：转成手动暂停，之后不会自动接着放");
             userPaused = p;
             if (!p) CheckCover(); // 先重新量一次遮挡：刚被盖住、每秒检查还没轮到时，也算在这次「继续」里，不会下一秒又被停掉
@@ -1696,13 +1858,17 @@ namespace DeepSeekBootAnimation
         /// 按「手动暂停 + 自动原因」算出该不该停，跟现在不一样才动播放器
         void ApplyPause(bool byUser)
         {
-            if (phase != Phase.Revealed) return;
+            if (phase != Phase.Revealed || isStatic) return;
             int active = autoWhy & ~autoMuted;
-            bool want = userPaused || active != 0;
+            // 时机保护（窗口可见时）：
+            //   自动暂停：开屏还没走完、还没出第一帧、静态图还没交接完、正在重建 / 接缝时先不暂停，等稳了再按最新原因停；
+            //   手动暂停：还没出第一帧、静态图还没交接完时也先让播放器跑出画面再停，免得把静态图或全透明卡死。
+            // 窗口隐藏（AutoHidden）优先决定暂停，绕过开屏尾段 / 首帧 / 静态交接 / 重建等待；恢复可见后再走现有交接逻辑
+            bool autoHidden = (active & AutoHidden) != 0;
+            bool handoffPending = !hidden && (waitFrame || stillLeaving);
+            bool autoDefer = !introGone || retiring != null || swapFrom != null || handoffPending;
+            bool want = autoHidden || (userPaused && !handoffPending) || (active != 0 && !autoDefer);
             if (want == paused) return;
-            // 自动暂停的时机保护：开屏还没走完、还没出第一帧、正在重建 / 接缝时旧播放器还在放、暂停管不到它，等下一秒再说。
-            // 等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后。自动接着放、用户手动操作都不挡
-            if (want && !byUser && (!introGone || waitFrame || retiring != null || swapFrom != null)) return;
             if (want)
             {
                 if (swapFrom != null) FinishSwap();   // 正在接缝：先接完
@@ -1718,8 +1884,10 @@ namespace DeepSeekBootAnimation
                 else if (activeLoop != null) activeLoop.Play();
                 lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1; // 卡住检测从现在重新算
             }
+            bool manual = byUser || (want && userPaused);
             Log.W((want ? "暂停循环背景" : "继续播放循环背景")
-                + (byUser ? "（手动）" : want ? "（自动：" + AutoWhyText(active) + "）" : "（自动）"));
+                + (manual ? "（手动）" : want ? "（自动：" + AutoWhyText(active) + "）" : "（自动）"));
+            if (want) UpdateStatic(0.5); // 开着静态背景、开屏尾巴还没放完就暂停：等不到放完，直接定格到最后一帧
         }
 
         /// 测试用：把 DeepSeek Harness 窗口那块屏幕截下来
@@ -1751,7 +1919,7 @@ namespace DeepSeekBootAnimation
     public class SettingsWindow : Window
     {
         readonly App app;
-        CheckBox introBox, loopBox;
+        CheckBox introBox, loopBox, staticBox;
         ComboBox gpuBox;
         Slider alphaSlider, volSlider;
         TextBlock alphaVal, volVal;
@@ -1769,9 +1937,11 @@ namespace DeepSeekBootAnimation
             sp.Children.Add(Header("打开 DeepSeek Harness 时"));
             introBox = new CheckBox { Content = "播放开屏动画", Margin = new Thickness(0, 6, 0, 4) };
             loopBox = new CheckBox { Content = "保留循环背景（半透明，点击穿透）", Margin = new Thickness(0, 4, 0, 4) };
+            staticBox = new CheckBox { Content = "背景停在开屏最后一帧（不放循环视频，省电）", Margin = new Thickness(0, 4, 0, 4) };
             introBox.Click += delegate { Changed(); };
             loopBox.Click += delegate { Changed(); };
-            sp.Children.Add(introBox); sp.Children.Add(loopBox);
+            staticBox.Click += delegate { Changed(); };
+            sp.Children.Add(introBox); sp.Children.Add(loopBox); sp.Children.Add(staticBox);
             sp.Children.Add(new TextBlock { Text = "两个都不勾 = 原装 DeepSeek Harness", Foreground = Brushes.Gray, FontSize = 12, Margin = new Thickness(0, 0, 0, 10) });
 
             alphaSlider = MakeSlider(sp, "背景不透明度", 0.8, out alphaVal);
@@ -1825,7 +1995,7 @@ namespace DeepSeekBootAnimation
         {
             loading = true;
             var c = app.Config;
-            introBox.IsChecked = c.PlayIntro; loopBox.IsChecked = c.LoopBackground;
+            introBox.IsChecked = c.PlayIntro; loopBox.IsChecked = c.LoopBackground; staticBox.IsChecked = c.StaticBackground;
             alphaSlider.Value = c.ResidualAlpha; volSlider.Value = c.IntroVolume;
             if (gpuBox != null) gpuBox.SelectedIndex = GpuPref.Current();
             alphaVal.Text = Math.Round(c.ResidualAlpha * 100) + "%"; volVal.Text = Math.Round(c.IntroVolume * 100) + "%";
@@ -1838,6 +2008,7 @@ namespace DeepSeekBootAnimation
             app.Update(delegate (Config c)
             {
                 c.PlayIntro = introBox.IsChecked == true; c.LoopBackground = loopBox.IsChecked == true;
+                c.StaticBackground = staticBox.IsChecked == true;
                 c.ResidualAlpha = alphaSlider.Value; c.IntroVolume = volSlider.Value;
             }, this);
         }
@@ -1851,7 +2022,7 @@ namespace DeepSeekBootAnimation
         public Config Config;
         Show show;
         WF.NotifyIcon tray;
-        WF.ToolStripMenuItem introItem, loopItem, loopNowItem, pauseItem, gpuItem;
+        WF.ToolStripMenuItem introItem, loopItem, staticItem, loopNowItem, pauseItem, gpuItem;
         WF.ToolStripLabel alphaLabel, volLabel;
         WF.TrackBar alphaBar, volBar;
         SettingsWindow settings;
@@ -2051,7 +2222,9 @@ namespace DeepSeekBootAnimation
             introItem.Click += delegate { Update(delegate (Config c) { c.PlayIntro = !c.PlayIntro; }, null); };
             loopItem = new WF.ToolStripMenuItem("保留循环背景");
             loopItem.Click += delegate { Update(delegate (Config c) { c.LoopBackground = !c.LoopBackground; }, null); };
-            m.Items.Add(introItem); m.Items.Add(loopItem);
+            staticItem = new WF.ToolStripMenuItem("背景停在开屏最后一帧");
+            staticItem.Click += delegate { Update(delegate (Config c) { c.StaticBackground = !c.StaticBackground; }, null); };
+            m.Items.Add(introItem); m.Items.Add(loopItem); m.Items.Add(staticItem);
             m.Items.Add(new WF.ToolStripSeparator());
 
             alphaLabel = new WF.ToolStripLabel("背景不透明度");
@@ -2117,6 +2290,7 @@ namespace DeepSeekBootAnimation
             menuLoading = true;
             introItem.Checked = Config.PlayIntro;
             loopItem.Checked = Config.LoopBackground;
+            staticItem.Checked = Config.StaticBackground;
             bool playing = show != null && show.Playing;
             loopNowItem.Text = !playing ? "开启循环背景" : show.InIntro ? "关掉开屏动画" : "关掉循环背景";
             pauseItem.Text = playing && show.Paused ? "继续播放循环背景" : "暂停循环背景";

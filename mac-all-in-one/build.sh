@@ -4,6 +4,9 @@
 set -e
 cd "${0:A:h}"
 command -v swiftc >/dev/null || { echo "需要先装 Xcode 命令行工具：xcode-select --install"; exit 1; }
+[[ -f VERSION ]] || { echo "找不到 VERSION 文件"; exit 1; }
+VERSION=$(tr -d '[:space:]' < VERSION)
+[[ -n "$VERSION" ]] || { echo "VERSION 文件为空"; exit 1; }
 typeset -A SRC=(claude ../claude gpt ../codex antigravity ../antigravity deepseek ../deepseek)
 for k d in ${(kv)SRC}; do
   [[ -f "$d/assets/intro.mp4" && -f "$d/assets/loop.mp4" ]] || { echo "找不到 $k 的动画：$d/assets/"; exit 1; }
@@ -23,7 +26,7 @@ for k d in ${(kv)SRC}; do
   mkdir -p "$APP/Contents/Resources/$k"
   cp "$d/assets/intro.mp4" "$d/assets/loop.mp4" "$APP/Contents/Resources/$k/"
 done
-cat > "$APP/Contents/Info.plist" <<'PLIST'
+cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -31,7 +34,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>AI 开机动画</string>
   <key>CFBundleExecutable</key><string>AIBootAnimations</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
