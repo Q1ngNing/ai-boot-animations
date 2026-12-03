@@ -55,7 +55,12 @@ Please understand how AI Wallpaper works and its caveats before installing:
 1. **Desktop window + first-frame static wallpaper**: the live video is a borderless window placed on the desktop layer. At the same time, the app temporarily sets your macOS static wallpaper to the first frame of the active animation (stored in `~/Library/Application Support/AI Wallpaper/`) so the translucent menu bar, Space switching, and Mission Control don't flash your old wallpaper underneath.
 2. **Direct edits to an undocumented macOS plist**: when updating static wallpapers across all Spaces or toggling the screen saver, the app directly reads and writes macOS's undocumented wallpaper store:
    `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`
-   It records your previous wallpaper and screen saver configuration before making changes. If a future macOS update changes the format of this file, automatic restoration may be incomplete—if that happens, simply re-select your preferred wallpaper or screen saver in **System Settings → Wallpaper / Screen Saver**.
+   Before making its first change, the app persists the full original configuration for every Space, display, and `SystemDefault`. During restoration, it only writes back entries that still point to AI Wallpaper's first-frame directory or screen saver plugin (leaving any wallpaper or screen saver you manually changed in System Settings untouched), re-reads `Index.plist` to verify every restored entry, and deletes backups only after everything succeeds.
+   Even in the **current version**, automatic restoration can still be incomplete or limited under certain conditions:
+   - The `Index.plist` layout is unrecognized (e.g., a future macOS update changes the schema, or macOS 13 has no `Index.plist`): the app stops writing to `Index.plist` and shows a limited-functionality notice at the top of the menu;
+   - Backup preferences were manually cleared or corrupted, or upgraded from an earlier version with incomplete backups;
+   - System Settings or another process keeps modifying `Index.plist` concurrently during writes, or an original static wallpaper file was moved/deleted.
+   Whenever any item fails to restore, AI Wallpaper preserves all remaining backups and reports the exact failing entry; you can always re-select your preferred wallpaper or screen saver in **System Settings → Wallpaper / Screen Saver** without harming the system.
 3. **How to restore everything**:
    - Unchecking **Enable wallpaper (「启用壁纸」)** or choosing **Quit (「彻底退出」)** restores your original desktop wallpaper
    - Unchecking **Use animation as screen saver (「屏保用动画」)** restores your original screen saver
@@ -70,7 +75,12 @@ Run from the source directory or the extracted Release archive:
 ./uninstall.sh
 ```
 
-The uninstall script runs `AIWallpaper --restore-and-quit` first to restore both your original wallpaper and original screen saver, then unloads the LaunchAgent and removes `~/Applications/AI Wallpaper.app`, `~/Library/Screen Savers/AI Wallpaper.saver`, `~/Library/Application Support/AI Wallpaper`, and app preferences.
+The uninstall script runs in the following order:
+1. Unloads the LaunchAgent and stops any running current or legacy wallpaper processes, waiting up to 10 seconds to confirm all processes have exited (so no running process can write back first-frame wallpapers during restoration);
+2. Runs `AIWallpaper --restore-and-quit` to restore every desktop wallpaper and screen saver entry still pointing to AI Wallpaper and verifies the restored state on disk;
+3. **Only after both desktop wallpaper and screen saver restoration completely succeed (exit code 0)** does it remove the LaunchAgent plist, `~/Applications/AI Wallpaper.app`, `~/Library/Screen Savers/AI Wallpaper.saver`, `~/Library/Application Support/AI Wallpaper`, and app preferences.
+
+If the old process fails to exit, the binary is missing, or any restoration item fails, the script aborts immediately **without deleting** the app, screen saver plugin, first-frame files, or preference backups. You can then manually re-select your wallpaper/screen saver in **System Settings → Wallpaper / Screen Saver**, or fix the reported issue and re-run `./uninstall.sh`.
 
 ## License
 

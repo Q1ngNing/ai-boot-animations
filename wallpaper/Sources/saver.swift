@@ -21,30 +21,61 @@ final class AIWallpaperSaverView: ScreenSaverView {
         layer?.backgroundColor = NSColor.black.cgColor
         animationTimeInterval = 1.0
 
-        let bundle = Bundle(for: AIWallpaperSaverView.self)
-        if let url = bundle.url(forResource: "loop", withExtension: "mp4") {
-            let p = AVQueuePlayer()
-            p.isMuted = true
-            looper = AVPlayerLooper(player: p, templateItem: AVPlayerItem(url: url))
-            let l = AVPlayerLayer(player: p)
-            l.videoGravity = .resizeAspectFill
-            l.frame = bounds
-            l.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-            layer?.addSublayer(l)
-            player = p
-            playerLayer = l
-        }
+        setupPlayerIfNeeded()
 
-        // 新系统的屏保宿主有时不会好好结束旧实例，收到「屏保要停了」就自己收摊，免得后台偷偷播放费电
+        // 收到系统屏保即将停止的通知时，只停止并释放本插件的播放资源，不结束宿主进程
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(willStop),
             name: NSNotification.Name("com.apple.screensaver.willstop"), object: nil)
     }
 
-    required init?(coder: NSCoder) { super.init(coder: coder) }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        animationTimeInterval = 1.0
+        setupPlayerIfNeeded()
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(willStop),
+            name: NSNotification.Name("com.apple.screensaver.willstop"), object: nil)
+    }
+
+    deinit {
+        DistributedNotificationCenter.default().removeObserver(self)
+        teardownPlayback()
+    }
+
+    private func setupPlayerIfNeeded() {
+        guard player == nil else { return }
+        let bundle = Bundle(for: AIWallpaperSaverView.self)
+        guard let url = bundle.url(forResource: "loop", withExtension: "mp4") else { return }
+
+        let p = AVQueuePlayer()
+        p.isMuted = true
+        looper = AVPlayerLooper(player: p, templateItem: AVPlayerItem(url: url))
+        let l = AVPlayerLayer(player: p)
+        l.videoGravity = .resizeAspectFill
+        l.frame = bounds
+        l.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        layer?.addSublayer(l)
+        player = p
+        playerLayer = l
+    }
+
+    private func teardownPlayback() {
+        player?.pause()
+        looper?.disableLooping()
+        looper = nil
+        player?.removeAllItems()
+        playerLayer?.player = nil
+        playerLayer?.removeFromSuperlayer()
+        playerLayer = nil
+        player = nil
+    }
 
     override func startAnimation() {
         super.startAnimation()
+        setupPlayerIfNeeded()
         player?.play()
     }
 
@@ -56,9 +87,14 @@ final class AIWallpaperSaverView: ScreenSaverView {
     override func animateOneFrame() {}
 
     @objc private func willStop() {
-        player?.pause()
-        // 不是预览小窗的话，宿主进程留着也没用，直接退出最干净
-        if !isPreview { exit(0) }
+        // 停止并释放本插件的播放器与图层资源（不调用 exit(0)，避免误杀宿主进程）
+        if Thread.isMainThread {
+            teardownPlayback()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.teardownPlayback()
+            }
+        }
     }
 
     override var hasConfigureSheet: Bool { false }
