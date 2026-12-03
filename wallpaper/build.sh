@@ -105,6 +105,9 @@ for bundle in "$TMP_APP" "$TMP_SAVER"; do
   codesign --verify --deep --strict "$bundle"
 done
 
+# 直接执行本次签名的包内入口。空备份来自参数域，dry-run 在第一次写偏好前返回。
+"$TMP_APP/Contents/MacOS/AIWallpaper" --prepare-upgrade --dry-run -savedEntries '{}'
+
 shlock -p $$ -f .build.lock || { echo "另一次构建正在替换 build" >&2; exit 1; }
 if [[ -e build ]]; then mv build "$TMPB/previous"; fi
 mv "$TMPB/output" build

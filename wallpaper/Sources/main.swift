@@ -68,7 +68,15 @@ enum Kind: String, CaseIterable {
 
 enum Store {
     static let domain = "io.github.celestewynne0506-pixel.ai-wallpaper"
-    static let prefs = UserDefaults(suiteName: domain)!
+    // App 内 bundle id 就是 domain，系统不接受用自己的 id 当 suite 名（会返回 nil），此时用 standard
+    static let prefs: UserDefaults = {
+        if Bundle.main.bundleIdentifier == domain { return .standard }
+        guard let suite = UserDefaults(suiteName: domain) else {
+            fputs("无法打开壁纸偏好域：\(domain)\n", stderr)
+            exit(1)
+        }
+        return suite
+    }()
     static let library = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library")
     static let url = library.appendingPathComponent("Application Support/com.apple.wallpaper/Store/Index.plist")
     static let frames = library.appendingPathComponent("Application Support/AI Wallpaper")
@@ -173,7 +181,7 @@ enum Store {
     }
 
     // 安装脚本在旧进程收到 TERM 之前也会走这里。旧版退出会删除 originalDesktopChoices。
-    static func migratePreferences(prepareUpgrade: Bool = false) throws {
+    static func migratePreferences(prepareUpgrade: Bool = false, readOnly: Bool = false) throws {
         if !prepareUpgrade && prefs.bool(forKey: "importedEntryBackups") { return }
         let legacy = prefs.persistentDomain(forName: "local.xiaoke.wallpaper") ?? [:]
         let current = prefs.persistentDomain(forName: domain) ?? [:]
@@ -190,6 +198,7 @@ enum Store {
                 }
             }
         }
+        if readOnly { return }   // 打包检查只走到第一次写偏好之前
         for key in ["animation", "saverAnimation"] where prefs.string(forKey: key) == nil {
             if let name = legacy[key] as? String, Animation(rawValue: name) != nil { prefs.set(name, forKey: key) }
         }
@@ -259,13 +268,13 @@ enum Store {
         var restoring: Bool { if case .restore = self { return true }; return false }
     }
 
-    static func reloadAgent() throws {
+    static func restart(_ process: String) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
-        p.arguments = ["-u", NSUserName(), "WallpaperAgent"]
+        p.arguments = ["-u", NSUserName(), process]
         try p.run()
         p.waitUntilExit()
-        guard p.terminationStatus == 0 else { throw Problem("WallpaperAgent 重载失败") }
+        guard p.terminationStatus == 0 else { throw Problem("\(process) 重载失败") }
     }
 
     // 13 没有 Index.plist 时只读系统选项，手动选中的本插件也须先换回。
@@ -316,7 +325,7 @@ enum Store {
         guard var root = (try? decode(before)) as? Plist else { throw Problem(unsupported) }
         let positions = try entries(root)
         var expected = [String: (choices: Choices, kind: Kind)](), resolved = Set<String>(), failures = [String]()
-        var changed = false
+        var changed = Set<Kind>()
         for kind in Kind.allCases {
             guard let action = actions[kind] else { continue }
             let suffix = "/" + kind.rawValue
@@ -361,16 +370,18 @@ enum Store {
                 expected[path] = (choices(next)!, kind)
                 if !(section as NSDictionary).isEqual(to: next) {
                     put(next, at: path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)[...], in: &root)
-                    changed = true
+                    changed.insert(kind)
                 }
             }
         }
-        if changed {
+        if !changed.isEmpty {
             let out = try encode(root)
             guard try Data(contentsOf: url) == before else { throw Problem("系统设置已变化，已中止写入") }
             try persist(records, key: backupKey)
             try out.write(to: url, options: .atomic)
-            try reloadAgent()
+            try restart("WallpaperAgent")
+            // macOS 26 浅色模式下 Dock 会沿用旧底图的菜单栏配色。
+            if #available(macOS 26, *), changed.contains(.desktop) { try restart("Dock") }
         }
         guard let fresh = try decode(Data(contentsOf: url)) as? Plist else { throw Problem(unsupported) }
         func checkReferences(_ path: String, _ value: Any) {
@@ -705,13 +716,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 // 两个命令行入口都在 AppKit 事件循环之前退出。
-if CommandLine.arguments.contains("--restore-and-quit") {
+let prepareUpgrade = CommandLine.arguments.contains("--prepare-upgrade")
+let restoreAndQuit = CommandLine.arguments.contains("--restore-and-quit")
+let readOnly = CommandLine.arguments.contains("--dry-run")
+if readOnly && (!prepareUpgrade || restoreAndQuit) {
+    fputs("--dry-run 仅适用于 --prepare-upgrade\n", stderr); exit(2)
+}
+if restoreAndQuit {
     do { try Store.update([.desktop: .restore, .idle: .restore], uninstalling: true); exit(0) }
     catch { fputs("壁纸 / 屏保恢复失败：\(error.localizedDescription)\n", stderr); exit(1) }
 }
-let prepareUpgrade = CommandLine.arguments.contains("--prepare-upgrade")
-do { try Store.migratePreferences(prepareUpgrade: prepareUpgrade) }
-catch {
+do {
+    if readOnly && (Bundle.main.bundleIdentifier != Store.domain || Store.prefs !== UserDefaults.standard) {
+        throw Problem("打包检查未使用应用自身的偏好域")
+    }
+    try Store.migratePreferences(prepareUpgrade: prepareUpgrade, readOnly: readOnly)
+} catch {
     fputs("备份迁移失败：\(error.localizedDescription)\n", stderr)
     if prepareUpgrade { exit(1) }
 }
