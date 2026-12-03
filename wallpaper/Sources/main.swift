@@ -135,16 +135,12 @@ enum Store {
 
     static func readableChoice(_ choice: Plist) -> Bool {
         guard let provider = choice["Provider"] as? String, !provider.isEmpty,
-              choice["Files"] is [Any], let data = choice["Configuration"] as? Data else { return false }
-        let key: String
+              let data = choice["Configuration"] as? Data else { return false }
         switch provider {
-        case "com.apple.wallpaper.choice.image": key = "url"
-        case "com.apple.wallpaper.choice.screen-saver": key = "module"
-        default: return true   // 其他 Provider 的数据整项备份、整项恢复
+        case "com.apple.wallpaper.choice.image", "com.apple.wallpaper.choice.screen-saver":
+            return (try? decode(data)) is Plist
+        default: return true
         }
-        guard let config = try? decode(data) as? Plist, let location = config[key] as? Plist,
-              let raw = location["relative"] as? String else { return false }
-        return filePath(raw) != nil
     }
 
     static func validBackup(_ value: Any?, _ kind: Kind) -> Bool {
@@ -152,6 +148,18 @@ enum Store {
               let list = (item as? Choices) ?? (item as? Plist).flatMap(choices),
               !list.isEmpty, list.allSatisfy(readableChoice) else { return false }
         return !references(item, kind)
+    }
+
+    static func restorablePath(_ path: String, _ kind: Kind) -> Bool {
+        let keys = path.components(separatedBy: "/")
+        guard keys.first == "", keys.last == kind.rawValue else { return false }
+        let location = Array(keys.dropFirst().dropLast())
+        if location == ["AllSpacesAndDisplays"] { return true }
+        if location.count == 2, location[0] == "Displays" { return UUID(uuidString: location[1]) != nil }
+        guard location.count >= 3, location[0] == "Spaces",
+              location[1].isEmpty || UUID(uuidString: location[1]) != nil else { return false }
+        return location.dropFirst(2) == ["Default"] ||
+            (location.count == 4 && location[2] == "Displays" && UUID(uuidString: location[3]) != nil)
     }
 
     static func persist(_ value: Plist, key: String) throws {
@@ -165,33 +173,21 @@ enum Store {
     }
 
     // 安装脚本在旧进程收到 TERM 之前也会走这里。旧版退出会删除 originalDesktopChoices。
-    static func migratePreferences() throws {
-        if prefs.bool(forKey: "importedEntryBackups") { return }
+    static func migratePreferences(prepareUpgrade: Bool = false) throws {
+        if !prepareUpgrade && prefs.bool(forKey: "importedEntryBackups") { return }
         let legacy = prefs.persistentDomain(forName: "local.xiaoke.wallpaper") ?? [:]
         let current = prefs.persistentDomain(forName: domain) ?? [:]
         var records = try backups()
         for kind in Kind.allCases {
-            var merged = Plist()
             for source in [current, legacy] {
-                if let map = source[kind.legacyKey] as? Plist {
-                    for (path, value) in map where !validBackup(merged[path], kind) { merged[path] = value }
-                } else if source[kind.legacyKey] != nil && !(legacy[kind.legacyKey] is Plist || current[kind.legacyKey] is Plist) {
-                    throw Problem("无法读取 \(kind.legacyKey) 备份")
+                for (path, value) in source[kind.legacyKey] as? Plist ?? [:]
+                    where restorablePath(path, kind) && !validBackup(records[path], kind) && validBackup(value, kind) {
+                    records[path] = value
                 }
-                if kind == .idle, !validBackup(merged[globalIdle], kind),
+                if kind == .idle, !validBackup(records[globalIdle], kind),
                    let value = source["previousIdleChoices"], validBackup(value, kind) {
-                    merged[globalIdle] = value
+                    records[globalIdle] = value
                 }
-            }
-            if kind == .idle, let global = [current, legacy].compactMap({ $0["previousIdleChoices"] as? Data }).first(where: { validBackup($0, kind) }) {
-                prefs.set(global, forKey: "previousIdleChoices")
-            }
-            if !merged.isEmpty { try persist(merged, key: kind.legacyKey) }
-            for (path, value) in merged where !validBackup(records[path], kind) { records[path] = value }
-        }
-        for key in ["originalWallpapers", "originalWallpaperOptions", "originalLinkedConfigs"] {
-            if let old = legacy[key] as? Plist {
-                try persist(old.merging(current[key] as? Plist ?? [:]) { _, new in new }, key: key)
             }
         }
         for key in ["animation", "saverAnimation"] where prefs.string(forKey: key) == nil {
@@ -212,48 +208,41 @@ enum Store {
     }
 
     // 逐层识别系统使用的位置。空间 ID 可以为空，位置字符串保留双斜杠。
-    static func entries(_ root: Plist, inspectLinked: Bool = false) throws -> [String: Plist] {
+    static func entries(_ root: Plist, inspect: (String, Any) -> Void = { _, _ in }) throws -> [String: Plist] {
         var result = [String: Plist]()
-        func walk(_ value: Any, _ keys: [String]) throws {
-            let path = "/" + keys.joined(separator: "/")
-            guard let node = value as? Plist else { throw Problem("\(unsupported)（\(path)）") }
-            let allowed: Set<String>
-            switch keys {
-            case []: allowed = ["AllSpacesAndDisplays", "SystemDefault", "Displays", "Spaces"]
-            case ["Spaces"], ["Displays"]:
-                guard node.keys.allSatisfy({ UUID(uuidString: $0) != nil || (keys == ["Spaces"] && $0.isEmpty) }) else {
-                    throw Problem("\(unsupported)（\(path)）")
-                }
-                allowed = Set(node.keys)
-            case let k where k.count == 2 && k[0] == "Spaces": allowed = ["Default", "Displays"]
-            case let k where k.count == 3 && k[0] == "Spaces" && k[2] == "Displays":
-                guard node.keys.allSatisfy({ UUID(uuidString: $0) != nil }) else { throw Problem("\(unsupported)（\(path)）") }
-                allowed = Set(node.keys)
-            default:
-                // 退出时可以只读核对联动位置；修改路径永远不接受它。
-                let sections = inspectLinked ? ["Desktop", "Idle", "Linked"] : ["Desktop", "Idle"]
-                let types = inspectLinked ? ["individual", "idle", "desktop", "linked"] : ["individual", "idle", "desktop"]
-                guard Set(node.keys).isSubset(of: sections + ["Type"]),
-                      node["Type"] == nil || types.contains(node["Type"] as? String ?? ""),
-                      sections.contains(where: { node[$0] != nil }) else { throw Problem("\(unsupported)（\(path)）") }
-                for key in sections where node[key] != nil {
-                    let location = path + "/" + key
-                    guard let section = node[key] as? Plist, let list = choices(section),
-                          !list.isEmpty, list.allSatisfy(readableChoice) else {
-                        throw Problem("\(unsupported)（\(location)）")
-                    }
-                    result[location] = section
-                }
-                return
+        func position(_ value: Any, _ path: String) {
+            inspect(path, value)
+            guard let node = value as? Plist, Set(node.keys).isSubset(of: ["Desktop", "Idle", "Type"]),
+                  node["Type"] == nil || ["individual", "desktop", "idle"].contains(node["Type"] as? String ?? "") else { return }
+            var sections = [String: Plist]()
+            for kind in Kind.allCases where node[kind.rawValue] != nil {
+                guard let section = node[kind.rawValue] as? Plist, let list = choices(section),
+                      !list.isEmpty, list.allSatisfy(readableChoice) else { return }
+                sections[path + "/" + kind.rawValue] = section
             }
-            guard Set(node.keys).isSubset(of: allowed) else { throw Problem("\(unsupported)（\(path)）") }
-            for (key, child) in node {
-                guard !key.contains("/") else { throw Problem(unsupported) }
-                try walk(child, keys + [key])
+            result.merge(sections) { _, new in new }
+        }
+        func displays(_ value: Any?, _ path: String) throws {
+            guard let value else { return }
+            guard let map = value as? Plist, map.keys.allSatisfy({ UUID(uuidString: $0) != nil }) else {
+                throw Problem("\(unsupported)（\(path)）")
+            }
+            for (id, node) in map { position(node, path + "/" + id) }
+        }
+        guard let global = root["AllSpacesAndDisplays"],
+              Set(root.keys).isSubset(of: ["AllSpacesAndDisplays", "SystemDefault", "Displays", "Spaces"]) else { throw Problem(unsupported) }
+        position(global, "/AllSpacesAndDisplays")
+        try displays(root["Displays"], "/Displays")
+        if let value = root["Spaces"] {
+            guard let spaces = value as? Plist else { throw Problem(unsupported) }
+            for (id, value) in spaces {
+                let path = "/Spaces/" + id
+                guard id.isEmpty || UUID(uuidString: id) != nil, let space = value as? Plist,
+                      Set(space.keys).isSubset(of: ["Default", "Displays"]) else { throw Problem("\(unsupported)（\(path)）") }
+                if let node = space["Default"] { position(node, path + "/Default") }
+                try displays(space["Displays"], path + "/Displays")
             }
         }
-        guard root["AllSpacesAndDisplays"] != nil else { throw Problem(unsupported) }
-        try walk(root, [])
         return result
     }
 
@@ -301,15 +290,11 @@ enum Store {
     }
 
     // 一次操作只提交一次，即使系统同时修改配置、写后核对失败，也不抢写第二遍。
-    static func update(_ actions: [Kind: Action]) throws {
+    static func update(_ actions: [Kind: Action], uninstalling: Bool = false) throws {
         try migratePreferences()
         var records = try backups()
         let restoring = actions.values.allSatisfy(\.restoring)
         let pending = records.keys.filter { path in actions.keys.contains { path.hasSuffix("/" + $0.rawValue) } }
-        if let linked = prefs.object(forKey: "originalLinkedConfigs"), (linked as? Plist)?.isEmpty != true {
-            let paths = (linked as? Plist)?.keys.sorted().joined(separator: "、") ?? "格式未知"
-            throw Problem("\(unsupported)（旧版联动备份：\(paths)）")
-        }
         guard records.keys.allSatisfy({ p in Kind.allCases.contains { p.hasSuffix("/" + $0.rawValue) } }) else {
             throw Problem("备份包含未知位置")
         }
@@ -319,27 +304,24 @@ enum Store {
             // 13 上从不写系统配置。有旧数据时不能把文件消失当作已恢复。
             if restoring, pending.isEmpty, error.domain == NSCocoaErrorDomain,
                error.code == NSFileReadNoSuchFileError, ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 13,
-               prefs.object(forKey: "previousIdleChoices") == nil, prefs.object(forKey: "originalWallpapers") == nil {
+               [domain, "local.xiaoke.wallpaper"].allSatisfy({ name in
+                   let domain = prefs.persistentDomain(forName: name) ?? [:]
+                   return domain["previousIdleChoices"] == nil && domain["originalWallpapers"] == nil
+               }) {
                 try verifyOlderSystem(Set(actions.keys))
                 return
             }
             throw Problem("\(unsupported)（Index.plist：\(error.localizedDescription)；待恢复 \(pending.joined(separator: "、"))）")
         }
         guard var root = (try? decode(before)) as? Plist else { throw Problem(unsupported) }
-        let positions: [String: Plist]
-        do { positions = try entries(root) }
-        catch {
-            if restoring, pending.isEmpty, (try? entries(root, inspectLinked: true)) != nil,
-               !actions.keys.contains(where: { references(root, $0) }) { return }
-            throw error
-        }
-        var expected = [String: Plist](), resolved = Set<String>(), failures = [String]()
+        let positions = try entries(root)
+        var expected = [String: (choices: Choices, kind: Kind)](), resolved = Set<String>(), failures = [String]()
         var changed = false
         for kind in Kind.allCases {
             guard let action = actions[kind] else { continue }
             let suffix = "/" + kind.rawValue
             let visible = positions.filter { $0.key.hasSuffix(suffix) }
-            if visible.isEmpty && !action.restoring { failures.append("\(kind.title)：\(unsupported)") }
+            if positions.isEmpty, case .apply = action { failures.append("\(kind.title)：\(unsupported)") }
             for (path, section) in visible {
                 let mine = references(section, kind)
                 let backup = records[path]
@@ -376,36 +358,48 @@ enum Store {
                     }
                     next = replacing(section, with: target)
                 }
-                expected[path] = next
+                expected[path] = (choices(next)!, kind)
                 if !(section as NSDictionary).isEqual(to: next) {
                     put(next, at: path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)[...], in: &root)
                     changed = true
                 }
             }
-            if action.restoring {
-                failures += pending.filter { $0.hasSuffix(suffix) && visible[$0] == nil }.map { "\($0) 暂时不可见" }
-            }
         }
         if changed {
-            try persist(records, key: backupKey)
             let out = try encode(root)
             guard try Data(contentsOf: url) == before else { throw Problem("系统设置已变化，已中止写入") }
+            try persist(records, key: backupKey)
             try out.write(to: url, options: .atomic)
+            try reloadAgent()
         }
-        if changed || !resolved.isEmpty { try reloadAgent() }
         guard let fresh = try decode(Data(contentsOf: url)) as? Plist else { throw Problem(unsupported) }
-        let checked = try entries(fresh)
-        for (path, section) in expected {
-            guard let actual = checked[path], (actual as NSDictionary).isEqual(to: section) else {
-                throw Problem("\(path) 写后核对失败，已保留备份")
+        func checkReferences(_ path: String, _ value: Any) {
+            for (kind, action) in actions where action.restoring && references(value, kind) {
+                failures.append("\(path) 仍有本应用的\(kind.title)资源引用")
             }
         }
-        for (kind, action) in actions where action.restoring && references(fresh, kind) {
-            failures.append("\(kind.title)仍有本应用的资源引用")
+        let checked = try entries(fresh, inspect: checkReferences)
+        // 默认模板永不作为位置处理，仅在恢复时核对整份文件是否还有引用。
+        if let template = fresh["SystemDefault"] { checkReferences("/SystemDefault", template) }
+        for (path, target) in expected {
+            guard let actual = checked[path], let list = choices(actual),
+                  (list as NSArray).isEqual(to: target.choices) else {
+                throw Problem("\(path) 写后核对失败，已保留备份")
+            }
+            if resolved.contains(path), references(actual, target.kind) { resolved.remove(path) }
+        }
+        var orphans = [String]()
+        if uninstalling && failures.isEmpty {
+            orphans = pending.filter { path in
+                path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+                    .reduce(fresh as Any?) { ($0 as? Plist)?[String($1)] } == nil
+            }.sorted()
+            resolved.formUnion(orphans)
         }
         if !resolved.isEmpty {
             for path in resolved { records.removeValue(forKey: path) }
             try persist(records, key: backupKey)
+            for path in orphans { fputs("已删除孤儿备份：\(path)\n", stderr) }
         }
         if !failures.isEmpty { throw Problem(failures.sorted().joined(separator: "；")) }
     }
@@ -439,12 +433,18 @@ enum ScreenSaverSwitch {
         return try Store.choice("screen-saver", ["module": ["relative": Store.saver.absoluteString]])
     }
 
-    static func status() throws -> NSControl.StateValue {
+    static func status() throws -> NSControl.StateValue? {
         guard let root = try Store.decode(Data(contentsOf: Store.url)) as? Plist else { throw Problem(Store.unsupported) }
-        let entries = try Store.entries(root)
-        let pending = try Store.backups().keys.contains { $0.hasSuffix("/Idle") }
-        if entries.contains(where: { $0.key.hasSuffix("/Idle") && Store.references($0.value, .idle) }) { return .on }
-        return pending ? .mixed : .off
+        var hasReference = false
+        let entries = try Store.entries(root) { _, node in
+            if Store.references(node, .idle) { hasReference = true }
+        }
+        let idle = entries.filter { $0.key.hasSuffix("/Idle") }
+        let pending = try Store.backups().keys.contains { idle[$0] != nil }
+        if idle.values.contains(where: { Store.references($0, .idle) }) { return .on }
+        if pending || (idle.isEmpty && hasReference) { return .mixed }
+        guard !entries.isEmpty else { throw Problem(Store.unsupported) }
+        return idle.isEmpty ? nil : .off
     }
 
     // 改视频和签名都在副本里完成。交换同卷两个目录只有一个提交点。
@@ -502,9 +502,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         setupStatusItem()
         let preferred = Store.prefs.string(forKey: "saverAnimation").flatMap(Animation.init(rawValue:)) ?? anim
-        setSaverVideo(preferred)
+        let hasSaver = FileManager.default.fileExists(atPath: Store.saver.path)
+        if hasSaver { setSaverVideo(preferred) }
         refresh()
-        applyDesktop(migrateSaver: true)
+        applyDesktop(migrateSaver: hasSaver)
 
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -585,7 +586,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applyDesktop(migrateSaver: Bool = false) {
         do {
             var actions: [Kind: Store.Action] = [.desktop: .apply(try StillWallpaper.choice(anim))]
-            if migrateSaver { actions[.idle] = .migrate(try ScreenSaverSwitch.choice()) }
+            if migrateSaver, let target = try? ScreenSaverSwitch.choice() {
+                actions[.idle] = .migrate(target)
+            }
             try Store.update(actions)
             desktopError = nil
         } catch { desktopError = error.localizedDescription }
@@ -663,9 +666,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         var warning = [desktopError, saverError, videoError].compactMap { $0 }.joined(separator: "；")
         do {
-            saverItem.state = try ScreenSaverSwitch.status()
+            let state = try ScreenSaverSwitch.status()
+            saverItem.state = state ?? .off
             saverItem.title = saverItem.state == .mixed ? "屏保用动画（点此核对待恢复的位置）" : "屏保用动画"
-            saverItem.isEnabled = true
+            saverItem.isEnabled = state != nil
         } catch {
             saverItem.isEnabled = false
             if !warning.contains(Store.unsupported) { warning = [Store.unsupported, warning].filter { !$0.isEmpty }.joined(separator: "；") }
@@ -677,7 +681,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func toggleSaver() {
         do {
-            let action: Store.Action = try ScreenSaverSwitch.status() == .off ? .apply(ScreenSaverSwitch.choice()) : .restore
+            guard let state = try ScreenSaverSwitch.status() else { throw Problem(Store.unsupported) }
+            let action: Store.Action = state == .off ? .apply(try ScreenSaverSwitch.choice()) : .restore
             try Store.update([.idle: action])
             saverError = nil
         } catch {
@@ -691,7 +696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func quit() { NSApp.terminate(nil) }
     @objc func screensChanged() {
         guard !waitingToQuit else { return }
-        if enabled && desktopError == nil { applyDesktop() }
+        if enabled { applyDesktop() }
         tearDown()
         refresh()
     }
@@ -701,15 +706,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 // 两个命令行入口都在 AppKit 事件循环之前退出。
 if CommandLine.arguments.contains("--restore-and-quit") {
-    do { try Store.update([.desktop: .restore, .idle: .restore]); exit(0) }
+    do { try Store.update([.desktop: .restore, .idle: .restore], uninstalling: true); exit(0) }
     catch { fputs("壁纸 / 屏保恢复失败：\(error.localizedDescription)\n", stderr); exit(1) }
 }
-do { try Store.migratePreferences() }
+let prepareUpgrade = CommandLine.arguments.contains("--prepare-upgrade")
+do { try Store.migratePreferences(prepareUpgrade: prepareUpgrade) }
 catch {
     fputs("备份迁移失败：\(error.localizedDescription)\n", stderr)
-    if CommandLine.arguments.contains("--prepare-upgrade") { exit(1) }
+    if prepareUpgrade { exit(1) }
 }
-if CommandLine.arguments.contains("--prepare-upgrade") { exit(0) }
+if prepareUpgrade { exit(0) }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

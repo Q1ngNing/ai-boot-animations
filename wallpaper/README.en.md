@@ -54,20 +54,20 @@ Once installed, **✨ 壁纸** appears on the right side of the menu bar (menu l
 
 The live desktop plays in a muted desktop-level window. With supported settings, the app also uses the animation’s first frame behind the menu bar and between Spaces. These frames are stored in `~/Library/Application Support/AI Wallpaper/`.
 
-- The app reads and updates the private macOS file `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`. It handles ordinary `Desktop` and `Idle` entries in recognized global, system default, Space and display locations. Linked settings, unknown layouts and an unavailable file disable automatic system changes. The menu displays “当前桌面设置不支持换静态壁纸/屏保”. Video playback still works, including on macOS 13 without this file.
-- Before the first change at each location, the app saves its full entry in app preferences. Turning off the wallpaper or quitting restores the desktop. Turning off the screen saver option restores the saver. Each location is checked on disk. A manual selection made in System Settings takes precedence. Backups for a disconnected display or missing Space stay available for another restore attempt.
+- The app reads and updates the private macOS file `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`. It handles ordinary `Desktop` and `Idle` entries in global, Space and display locations. It leaves `SystemDefault`, linked settings and unrecognized locations untouched. The menu displays “当前桌面设置不支持换静态壁纸/屏保” when no usable location exists, the root or Space/display structure is unrecognized, or the file cannot be read. Video playback still works, including on macOS 13 without this file.
+- Before the first change at each location, the app saves its full entry in app preferences. Turning off the wallpaper or quitting restores the desktop. Turning off the screen saver option restores the saver. The app verifies the saved `Choices` at each location on disk. A manual selection made in System Settings takes precedence. Backups for a disconnected display or missing Space stay available for another restore attempt.
 - If the file changes before the write, the operation stops. A failed read-back or system reload also stops the operation and preserves the backups. Another writer can still change the private file between the final read and replacement. Verification checks the file on disk. macOS controls when it displays the result.
-- When upgrading from the original 壁纸 app, the installer preserves backups before stopping the old process. It migrates only references with a usable backup for that location. A global saver backup from the old app can restore only the global entry. Local entries, image-path-only backups and linked settings from experimental builds may require manual recovery. If you added the old app to Open at Login yourself, disable that item in System Settings → General → Login Items.
+- When upgrading from the original 壁纸 app, the installer preserves backups before stopping the old process. It migrates only references with a usable backup for that location. A global saver backup from the old app can restore only the global entry. Local entries and image-path-only backups may require manual recovery. The app skips legacy linked backups. Restoration reports any linked or unrecognized location that still references the app’s resources. If you added the old app to Open at Login yourself, disable that item in System Settings → General → Login Items.
 
 ## Uninstall
 
-From the source directory or extracted Release archive, run:
+Both the one-line and source installers leave an uninstall script on your Mac. Run this in Terminal.
 
 ```bash
-./uninstall.sh
+zsh "$HOME/Library/Application Support/AI Wallpaper/uninstall.sh"
 ```
 
-The script preserves any backups needed for the upgrade, unloads the two known login agents and confirms that both wallpaper processes have stopped. It then runs `AIWallpaper --restore-and-quit` to restore and verify the desktop and screen saver together. Full success allows it to remove the public app, saver, first frames, login agent files and public app preferences.
+The script preserves any backups needed for the upgrade, unloads the two known login agents and confirms that both wallpaper processes have stopped. It then runs `AIWallpaper --restore-and-quit` to restore and verify the desktop and screen saver together. Once the entire configuration is free of app references, it deletes orphan backups for missing locations and prints their paths. Full success allows it to remove the public app, saver, first frames, login agent files and public app preferences.
 
 If the app is missing, shutdown fails or a location cannot be verified, the script stops and keeps the installed files and pending backups. Check the reason or location printed in Terminal. Reconnect the display, return to the relevant Space or select your preferred wallpaper and saver in System Settings, then try again. Incomplete legacy backups can leave locations that the app still cannot verify. The original 壁纸 app, assets, screen savers and preferences remain available for manual recovery.
 

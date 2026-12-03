@@ -8,11 +8,12 @@ trap 'rm -f "$lock"' EXIT
 trap 'exit 1' HUP INT TERM
 src=.
 if [[ -f Sources/main.swift ]]; then ./build.sh; src=build; fi
-mkdir -p "${app:h}" "${saver:h}" "$agents"
+mkdir -p "${app:h}" "${saver:h}" "$agents" "$support/tools"
 find_agents
 
 # 每份新件暂存在目标同卷；旧件一旦移走，old 就是回滚依据。
-targets=("$app" "$saver" "$agent")
+targets=("$app" "$saver" "$agent" "$support/uninstall.sh" "$support/tools/services.sh")
+new_count=${#targets}
 for file in "${(@v)agent_files}"; do [[ "$file" == "$agent" ]] || targets+=("$file"); done
 typeset -a stages placed previously_loaded
 stopping=0
@@ -52,6 +53,8 @@ for file in "${targets[@]}"; do stages+=("$(mktemp -d "${file:h}/.AIWallpaper.XX
 new_app="${stages[1]}/${app:t}"
 new_saver="${stages[2]}/${saver:t}"
 new_agent="${stages[3]}/${agent:t}"
+install -m 755 uninstall.sh "${stages[4]}/uninstall.sh"
+install -m 644 tools/services.sh "${stages[5]}/services.sh"
 for bundle in "$new_app" "$new_saver"; do
   ditto "$src/${bundle:t}" "$bundle"
   codesign --verify --strict --deep "$bundle"
@@ -86,7 +89,7 @@ stop_services || fail "无法确认服务已停，安装中止"
 for (( i=1; i<=${#targets}; ++i )); do
   file=${targets[i]}
   if [[ -e "$file" || -L "$file" ]]; then mv "$file" "${stages[i]}/old"; fi
-  if (( i <= 3 )); then
+  if (( i <= new_count )); then
     placed[i]=yes
     mv "${stages[i]}/${file:t}" "$file"
   fi

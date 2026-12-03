@@ -1,8 +1,8 @@
 #!/bin/zsh
 set -eu
 setopt pipefail
-cd "${0:A:h}"
-source tools/services.sh
+source "${0:A:h}/tools/services.sh"
+cd /
 lock_install
 trap 'rm -f "$lock"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -16,5 +16,5 @@ stop_services || fail "无法确认服务与进程已停，已中止卸载。$ma
 "$bin" --restore-and-quit || fail "恢复未完成，安装文件和剩余备份已保留。$manual"
 for file in "${(@v)agent_files}"; do rm -f "$file"; done
 rm -rf "$app" "$saver" "$support"
-defaults delete "$label"
+defaults delete "$label" 2>/dev/null || true
 echo "壁纸与屏保已核对，AI Wallpaper 已卸载。"
