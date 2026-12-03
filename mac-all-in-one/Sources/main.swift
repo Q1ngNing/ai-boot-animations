@@ -1013,9 +1013,11 @@ final class Controller: NSObject {
 
     @objc func toggleIntro() { update { $0.playIntro.toggle() }; refreshMenu(); log("开屏动画 → \(config.playIntro)") }
     @objc func toggleLoop() { update { $0.loopBackground.toggle() }; refreshMenu(); log("循环背景 → \(config.loopBackground)") }
-    @objc func previewIntro() { show?.teardown(); _ = startOnCurrentWindow(withIntro: true, exitWhenDone: false) }
-    @objc func previewLoop() { show?.teardown(); _ = startOnCurrentWindow(withIntro: false, exitWhenDone: false) }
-    @objc func stopShow() { show?.finish(fast: true) }
+    @objc func previewIntro() { cancelWaiting(); show?.teardown(); _ = startOnCurrentWindow(withIntro: true, exitWhenDone: false) }
+    @objc func previewLoop() { cancelWaiting(); show?.teardown(); _ = startOnCurrentWindow(withIntro: false, exitWhenDone: false) }
+    @objc func stopShow() { cancelWaiting(); show?.finish(fast: true) }
+    /// 手动开始/关掉动画时，取消「等主窗口出现」：否则等到窗口后会再建一场，盖掉手动开的那场（旧的没走 teardown，定时器和监听都漏掉）
+    func cancelWaiting() { waiting?.invalidate(); waiting = nil }
     @objc func toggleLoopNow() {
         if let s = show, s.phase == .intro || s.phase == .revealed { s.finish(fast: true) } else { previewLoop() }
     }
@@ -1042,6 +1044,7 @@ final class Controller: NSObject {
         waiting?.invalidate()
         waiting = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
+            if self.show != nil { timer.invalidate(); self.waiting = nil; return }   // 已经有一场在放（手动开的），不再重复建
             if let t = findTargetWindow(pid: pid) {
                 timer.invalidate()
                 self.waiting = nil

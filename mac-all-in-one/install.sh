@@ -24,6 +24,7 @@ OLD=(claude ClaudeBootAnimation claude-boot-animation
      antigravity AntigravityBootAnimation antigravity-boot-animation
      deepseek DeepSeekBootAnimation deepseek-boot-animation)
 found=()
+yes=0
 mkdir -p "$CFG"
 for k n l in $OLD; do
   src="$HOME/Library/Application Support/$n/config.json"
@@ -37,9 +38,38 @@ if (( ${#found} )); then
     echo
     echo "发现已经装着原版小程序：${(j:、:)found}"
     echo "四合一已经包含它们的动画。两个都开着的话，同一个窗口上会叠两层动画。"
-    read "ans?要卸掉这些原版吗？设置已经搬过来了 [Y/n] " < /dev/tty || ans=""
-    [[ -z "$ans" || "$ans" == [yY]* ]] && yes=1 || yes=0
+    # 读不到输入（不是在终端里跑）时一律保留原版，不替用户做删除的决定
+    if read "ans?要卸掉这些原版吗？设置已经搬过来了 [Y/n] " < /dev/tty 2>/dev/null; then
+      [[ -z "$ans" || "$ans" == [yY]* ]] && yes=1 || yes=0
+    else
+      echo; echo "没法询问，先保留原版。想卸掉的话以后重新运行安装并加 --remove-old"; yes=0
+    fi
   fi
+fi
+
+# 先停掉旧的四合一
+launchctl bootout "gui/$UID_/$LABEL" 2>/dev/null || true
+pkill -f 'AIBootAnimations.app/Contents/MacOS/AIBootAnimations' 2>/dev/null || true
+mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
+# 先复制到旁边、复制成功再替换：复制失败时旧版还在
+rm -rf "$DEST.new"; ditto "$SRC_APP" "$DEST.new"
+rm -rf "$DEST"; mv "$DEST.new" "$DEST"
+xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
+cat > "$PLIST" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>$DEST/Contents/MacOS/AIBootAnimations</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ProcessType</key><string>Interactive</string>
+</dict></plist>
+PL
+launchctl bootstrap "gui/$UID_" "$PLIST"
+
+# 四合一装好、启动成功之后再卸原版（中途失败的话原版还在）
+if (( ${#found} )); then
   if (( yes )); then
     for k n l in $OLD; do
       (( ${found[(Ie)$n]} )) || continue
@@ -57,25 +87,6 @@ if (( ${#found} )); then
     echo "保留了原版：${(j:、:)found}。建议在四合一菜单里把对应应用的「播放开屏动画」「保留循环背景」关掉，免得叠两层。"
   fi
 fi
-
-# 先停掉旧的四合一
-launchctl bootout "gui/$UID_/$LABEL" 2>/dev/null || true
-pkill -f 'AIBootAnimations.app/Contents/MacOS/AIBootAnimations' 2>/dev/null || true
-mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
-rm -rf "$DEST"; ditto "$SRC_APP" "$DEST"
-xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
-cat > "$PLIST" <<PL
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$DEST/Contents/MacOS/AIBootAnimations</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>ProcessType</key><string>Interactive</string>
-</dict></plist>
-PL
-launchctl bootstrap "gui/$UID_" "$PLIST"
 sleep 1.5
 open "$DEST"   # 已在运行时再打开一次 = 弹出设置窗口
 echo

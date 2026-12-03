@@ -14,4 +14,5 @@ trap 'rm -rf "$TMP"' EXIT
 echo "⬇️  正在下载 AI 开机动画 Mac 四合一（约 200MB）…"
 curl -fL --progress-bar -o "$TMP/pkg.zip" "$URL"
 ditto -x -k "$TMP/pkg.zip" "$TMP/pkg"
-zsh "$TMP/pkg/AIBootAnimations/install.sh"
+# 可转发 --keep-old / --remove-old：curl -fsSL …/web-install.sh | zsh -s -- --keep-old
+zsh "$TMP/pkg/AIBootAnimations/install.sh" "$@"
