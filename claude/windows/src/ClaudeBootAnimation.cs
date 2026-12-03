@@ -391,7 +391,11 @@ namespace ClaudeBootAnimation
         // 目前没想好如何判断部分穿透的窗口
         public static bool FullyTransparent(IntPtr h)
         {
-            if ((GetLong(h, GWL_EXSTYLE) & WS_EX_LAYERED) == 0) return false;
+            long ex = GetLong(h, GWL_EXSTYLE);
+            if ((ex & WS_EX_LAYERED) == 0) return false;
+            // 分层 + 鼠标穿透（WS_EX_TRANSPARENT）的窗口当作透明：透明壁纸、桌面挂件这类铺满全屏的
+            // 装饰浮层（如 ChatGPT-Sun-Wallpaper，ex=0x080800A0），算成遮挡会让动画一开就停、永远不放
+            if ((ex & WS_EX_TRANSPARENT) != 0) return true;
             // 这里内联了在我电脑上编译失败
             uint key, flags;
             byte alpha;
