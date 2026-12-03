@@ -71,6 +71,22 @@ zsh "$HOME/Library/Application Support/AI Wallpaper/uninstall.sh"
 
 如果程序缺失、停服务失败或有任何位置无法确认，脚本会停止，保留安装文件和待恢复的备份。终端会给出原因或位置。请接回外接屏、切回对应空间，或在「系统设置 → 墙纸 / 屏幕保护程序」手动选回后重试。旧版没有足够恢复资料时，程序会继续报告无法确认的位置。原版「壁纸」的 App、素材、屏保和偏好保留供手动恢复使用。
 
+## Windows 用户
+
+暂时没有 Windows 版。四段循环视频可以直接下载，**仅限个人在自己电脑上设为壁纸**：
+
+| 动画 | 下载 |
+|---|---|
+| Claude | [loop.mp4](https://github.com/wynneceles/ai-boot-animations/raw/main/claude/assets/loop.mp4) |
+| GPT | [loop.mp4](https://github.com/wynneceles/ai-boot-animations/raw/main/codex/assets/loop.mp4) |
+| Gemini | [loop.mp4](https://github.com/wynneceles/ai-boot-animations/raw/main/antigravity/assets/loop.mp4) |
+| DeepSeek | [loop.mp4](https://github.com/wynneceles/ai-boot-animations/raw/main/deepseek/assets/loop.mp4) |
+
+- **Wallpaper Engine**：打开「壁纸编辑器 → 创建壁纸」，选下载的 `loop.mp4`，在本地使用即可，**不要点发布到创意工坊**
+- **Lively Wallpaper**（免费，微软商店可装）：点「＋」添加壁纸，选下载的 `loop.mp4`
+
+> ⚠️ **视频版权归作者所有，仅限个人自用。禁止上传到 Wallpaper Engine 创意工坊、Steam 或任何其他平台，禁止二次分发，一经发现将从严处理。**
+
 ## 授权
 
 - 代码：[GPL-3.0](../LICENSE)，可自由使用、学习和修改；发布修改版须同样以 GPL-3.0 开源并保留原作者署名

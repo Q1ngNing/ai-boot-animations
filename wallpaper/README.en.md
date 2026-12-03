@@ -72,6 +72,22 @@ The script preserves any backups needed for the upgrade, unloads the two known l
 
 If the app is missing, shutdown fails or a location cannot be verified, the script stops and keeps the installed files and pending backups. Check the reason or location printed in Terminal. Reconnect the display, return to the relevant Space or select your preferred wallpaper and saver in System Settings, then try again. Incomplete legacy backups can leave locations that the app still cannot verify. The original 壁纸 app, assets, screen savers and preferences remain available for manual recovery.
 
+## Windows users
+
+There is no Windows version yet. You can download the four loop videos directly, **for personal use as a wallpaper on your own computer only**:
+
+| Animation | Download |
+|---|---|
+| Claude | [loop.mp4](https://github.com/wynneceles/ai-boot-animations/raw/main/claude/assets/loop.mp4) |
+| GPT | [loop.mp4](https://github.com/wynneceles/ai-boot-animations/raw/main/codex/assets/loop.mp4) |
+| Gemini | [loop.mp4](https://github.com/wynneceles/ai-boot-animations/raw/main/antigravity/assets/loop.mp4) |
+| DeepSeek | [loop.mp4](https://github.com/wynneceles/ai-boot-animations/raw/main/deepseek/assets/loop.mp4) |
+
+- **Wallpaper Engine**: open "Wallpaper Editor → Create Wallpaper", pick the downloaded `loop.mp4` and use it locally. **Do not publish it to the Workshop.**
+- **Lively Wallpaper** (free, available in the Microsoft Store): click "+" to add a wallpaper and pick the downloaded `loop.mp4`.
+
+> ⚠️ **The videos are copyrighted by the author and for personal use only. Uploading them to the Wallpaper Engine Workshop, Steam or any other platform, or redistributing them in any form, is strictly prohibited. Violations will be dealt with severely.**
+
 ## License
 
 - Code: [GPL-3.0](../LICENSE) — free to use, study, and modify; any modified version you distribute must also be open-sourced under GPL-3.0 with original author attribution
