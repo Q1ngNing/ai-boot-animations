@@ -899,7 +899,7 @@ namespace AntigravityBootAnimation
                 m.MediaOpened += delegate
                 {
                     if (primed) return; primed = true;
-                    if ((m != activeLoop && m != handTo) || phase == Phase.Intro) { m.Pause(); m.Position = TimeSpan.Zero; }
+                    if ((m != activeLoop && m != handTo) || phase == Phase.Intro || paused) { m.Pause(); m.Position = TimeSpan.Zero; }
                 };
                 m.Play();
             }
@@ -972,7 +972,7 @@ namespace AntigravityBootAnimation
         {
             isStatic = true;
             int token = ++staticToken;
-            paused = false;              // 静态背景本来就不动，「暂停」用不上；关掉静态背景后循环照常放
+            paused = false; userPaused = false; // 静态背景本来就不动，「暂停」用不上；关掉静态背景后循环照常放
             pendingAt = 0;               // 排着的重建作废
             waitFrame = false;           // 不等视频出帧了
             stillLeaving = false;
@@ -1009,6 +1009,10 @@ namespace AntigravityBootAnimation
             isStatic = false;
             ++staticToken;
             Log.W("静态背景关掉，恢复循环背景");
+            // 静态背景期间停掉了遮挡和空闲检查，清掉可能过期的原因（保留 AutoHidden），下一轮立刻重查
+            autoWhy &= ~(AutoCovered | AutoIdle);
+            autoMuted &= ~(AutoCovered | AutoIdle);
+            nextCheckCoverTime = 0; nextIdleCheckMs = 0;
             if (loopA == null) CreateLoops();   // 播放器已经关掉了就重建
             else if (activeLoop != null) activeLoop.Play(); // 还在淡入、没来得及关：接着放（进静态前若暂停过，这里恢复）
             if (intro != null && !introClosing)
@@ -1533,9 +1537,9 @@ namespace AntigravityBootAnimation
         /// 每秒估算浮层被更上层窗口盖住的面积；多个窗口重叠的部分只算一次
         void CheckCover()
         {
-            // overlay隐藏 || overlay未识别到 || 未进入循环动画
+            // 静态背景 || overlay隐藏 || overlay未识别到 || 未进入循环动画
             // 开屏动画不会进行暂停检测，只会检测循环
-            if (hidden || overlayH == IntPtr.Zero || phase != Phase.Revealed || !introGone) return;
+            if (isStatic || hidden || overlayH == IntPtr.Zero || phase != Phase.Revealed || !introGone) return;
             // 保存当前overlay的位置和大小
             Native.RECT box;
             // 如果读取失败或者读取数值有问题就退出
@@ -1781,6 +1785,7 @@ namespace AntigravityBootAnimation
 
         void CheckIdle(long now)
         {
+            if (isStatic) return;
             if (now < nextIdleCheckMs) return;
             nextIdleCheckMs = now + 1000;
             if (now >= nextPowerReadMs) { displayOffSec = Native.DisplayOffAfterSec(); nextPowerReadMs = now + 60000; }
@@ -1849,9 +1854,9 @@ namespace AntigravityBootAnimation
             int active = autoWhy & ~autoMuted;
             bool want = userPaused || active != 0;
             if (want == paused) return;
-            // 自动暂停的时机保护：开屏还没走完、还没出第一帧、正在重建 / 接缝时旧播放器还在放、暂停管不到它，等下一秒再说。
+            // 自动暂停的时机保护：开屏还没走完、还没出第一帧、静态图还没交接完（窗口可见时）、正在重建 / 接缝时旧播放器还在放、暂停管不到它，等下一秒再说。
             // 等待中的重建（pendingAt）不挡：暂停期间重建本来就推迟到继续播放后。自动接着放、用户手动操作都不挡
-            if (want && !byUser && (!introGone || waitFrame || retiring != null || swapFrom != null)) return;
+            if (want && !byUser && (!introGone || waitFrame || (stillLeaving && !hidden) || retiring != null || swapFrom != null)) return;
             if (want)
             {
                 if (swapFrom != null) FinishSwap();   // 正在接缝：先接完
