@@ -1,5 +1,9 @@
 # AI Boot Animations · AI 应用开机动画
 
+中文 | [English](README.en.md)
+
+[![License: GPL-3.0](https://img.shields.io/github/license/wynneceles/ai-boot-animations?color=blue)](LICENSE) [![Release](https://img.shields.io/github/v/release/wynneceles/ai-boot-animations?label=release)](https://github.com/wynneceles/ai-boot-animations/releases/latest) ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple) ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4) [![Stars](https://img.shields.io/github/stars/wynneceles/ai-boot-animations?style=flat&color=yellow&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI+PHBhdGggZD0iTTEyIDIuOGwyLjcgNS42IDYuMS45LTQuNCA0LjMgMSA2LjFMMTIgMTYuOGwtNS40IDIuOSAxLTYuMS00LjQtNC4zIDYuMS0uOXoiIGZpbGw9Im5vbmUiIHN0cm9rZT0id2hpdGUiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjwvc3ZnPg==)](https://github.com/wynneceles/ai-boot-animations/stargazers)
+
 给 Mac 和 Windows 上的 AI 桌面应用加开机动画：打开应用时先放一段开屏，再透出真正的界面，留下一层半透明的动态背景。每个动画都是独立的小程序，**不修改应用本体**，随时一键卸载。
 
 | 应用 | 动画 | 安装 |
@@ -8,6 +12,8 @@
 | **ChatGPT** 桌面端（含 Codex） | 星空塔罗龙娘：发光线稿 → 展翅、七张牌亮起 → 光带环绕 → 光汇入手心 → 甩牌挡嘴，带音效、英文配音和字幕；菜单栏 🌙 可调，和 Claude 版可以同时装；Mac 和 Windows 都有 | [codex/](codex/) |
 | **Antigravity**（Google 的 AI 编程工具） | Gemini 双剑少女：发光线稿 → 剑尖星芒 → 双剑相击，带音效、英文配音和字幕；菜单栏 ✦ 可调，和 Claude、GPT 版可以同时装；Mac、Windows 和 Linux 都有 | [antigravity/](antigravity/) |
 | **DeepSeek Harness**（DeepSeek 的 AI 编程工具） | 大肥鱼深海弓手：发光线稿 → 跃出海面对月张弓 → 箭拖着光尾消失 → 月下睁眼，带音效、英文配音和字幕；菜单栏 🐟 可调，和 Claude、GPT、Gemini 版可以同时装；Mac 和 Windows 都有 | [deepseek/](deepseek/) |
+| **Mac 四合一** | 所有动画菜单栏合并为一个 ✨ 进行管理，装的时候会搬走原版的设置，再问要不要卸掉原版 | [mac-all-in-one/](mac-all-in-one/) |
+| **AI Wallpaper**（仅 Mac） | 把四段开机动画的循环段放成动态桌面壁纸，另带系统屏保插件，桌面和屏保可分开选；一行安装：`curl -fsSL https://raw.githubusercontent.com/wynneceles/ai-boot-animations/main/wallpaper/web-install.sh \| zsh` | [wallpaper/](wallpaper/) |
 
 更多动画陆续加入。
 
@@ -62,8 +68,10 @@ cd ai-boot-animations/claude
 
 - **打开 Claude 时**：要不要播开屏动画、要不要留循环背景（两个都关 = 原装 Claude）
 - **背景不透明度**：循环背景盖得多浓，0% 到 60%
+- **背景停在开屏最后一帧**：开屏放完后背景定格成静态画面，不放循环视频、省电（默认关）
 - **开屏音量**：跟随系统音量再按比例调，系统静音时自动没声
 - **现在，在 Claude 窗口上**：马上播一次开屏 / 开启循环背景 / 关掉
+- **渲染显卡**（仅 Windows 双显卡电脑）：让 Windows 决定 / 省电（核显）/ 高性能（独显）。哪个更省电、更流畅因机器而异，选完自动重启小程序生效
 - **设置窗口、设置文件、卸载**
 
 <p align="center">
@@ -80,7 +88,3 @@ cd ai-boot-animations/claude
 - 动画素材：各文件夹 `assets/LICENSE.md` 单独说明（Claude 动画为 CC BY-NC-ND 4.0：可安装分享，不可商用、不可改后再发布）
 
 > 非官方同人项目，与各 AI 应用的开发公司无关。Claude 是 Anthropic 的商标，ChatGPT、Codex 是 OpenAI 的商标，Gemini、Antigravity 是 Google 的商标，DeepSeek 是其所有者的商标。
-
----
-
-**English:** Boot animations for AI desktop apps on macOS, Windows, and Linux (Antigravity). Each one is a small menu-bar/tray helper that overlays the app's window with an intro, then fades into a translucent, click-through looping background, without modifying the app itself. One-line install: `curl -fsSL https://raw.githubusercontent.com/wynneceles/ai-boot-animations/main/claude/web-install.sh | zsh` (macOS 13+, Apple Silicon or Intel). Windows 10/11: in PowerShell, `irm https://raw.githubusercontent.com/wynneceles/ai-boot-animations/main/claude/windows/web-install.ps1 | iex`. Linux (Antigravity, GTK 4 + GStreamer): `curl -fsSL https://raw.githubusercontent.com/wynneceles/ai-boot-animations/main/antigravity/linux/web-install.sh | bash`.
