@@ -813,6 +813,30 @@ class InstallerAndUninstallerTests(unittest.TestCase):
                     break
         return "\n".join(out)
 
+    def test_has_gnome_shell_schema_pipefail_safe(self) -> None:
+        linux_dir = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_gs = Path(tmp) / "fake-gsettings"
+            fake_gs.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo 'org.gnome.shell'\n"
+                "for i in $(seq 1 5000); do echo \"org.example.schema.$i\"; done\n",
+                encoding="utf-8",
+            )
+            fake_gs.chmod(0o755)
+            for script_name in ("install.sh", "uninstall.sh"):
+                fn_src = self._extract_fn(linux_dir / script_name, "has_gnome_shell_schema")
+                res = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        f"set -euo pipefail\nGSETTINGS_BIN={json.dumps(str(fake_gs))}\n{fn_src}\nhas_gnome_shell_schema\n",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{script_name}: {res.stderr}")
+
     def test_update_gsettings_ext_list_never_clears_on_error(self) -> None:
         linux_dir = Path(__file__).resolve().parent.parent
         for script_name in ("install.sh", "uninstall.sh"):

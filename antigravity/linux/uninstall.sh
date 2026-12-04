@@ -87,7 +87,7 @@ find_system_tool() {
 
 has_gnome_shell_schema() {
     [ -n "${GSETTINGS_BIN:-}" ] || return 1
-    env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" list-schemas 2>/dev/null | grep -qx 'org.gnome.shell'
+    env -u GSETTINGS_SCHEMA_DIR -u GSETTINGS_BACKEND "$GSETTINGS_BIN" list-schemas 2>/dev/null | grep -Fx 'org.gnome.shell' >/dev/null
 }
 
 update_gsettings_ext_list() {
